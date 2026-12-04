@@ -4,14 +4,17 @@ import {
 	createApiToken,
 	createUser,
 	findSessionByToken,
+	findUserByAgent,
 	getApiTokens,
 	getUsers,
 	login,
 	revokeApiToken,
+	updateUser,
 	verifyStoredPin,
 } from './auth.ts'
 import { getStorageAdapter, SqliteStorageAdapter, setStorageAdapter } from './storage/index.ts'
 import type { StoredPinHash } from './types.ts'
+import { validateCreateUser, validateUpdateUser } from './validation.ts'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 
@@ -246,5 +249,56 @@ describe('api tokens', () => {
 		await expect(
 			createApiToken({ userId: user.id, label: '  ', createdBy: 'system' }),
 		).rejects.toThrow('label')
+	})
+})
+
+describe('agent handles', () => {
+	beforeEach(() => {
+		setStorageAdapter(new SqliteStorageAdapter(':memory:'))
+	})
+
+	it('stores a handle on create and resolves it case-insensitively', async () => {
+		const user = await createUser({
+			name: 'void-agent',
+			pin: '123456',
+			agent: 'void',
+			createdBy: 'system',
+		})
+		expect(user.agent).toBe('void')
+		expect((await findUserByAgent('VOID'))?.id).toBe(user.id)
+	})
+
+	it('keeps handles unique and lets an admin move or clear one', async () => {
+		await createUser({ name: 'a', pin: '123456', agent: 'void', createdBy: 'system' })
+		const b = await createUser({ name: 'b', pin: '123456', createdBy: 'system' })
+		expect(b.agent).toBeNull()
+		await expect(updateUser(b.id, { agent: 'Void' })).rejects.toThrow('already used')
+		await expect(
+			createUser({ name: 'c', pin: '123456', agent: 'void', createdBy: 'system' }),
+		).rejects.toThrow('already used')
+		expect((await updateUser(b.id, { agent: 'packpack' }))?.agent).toBe('packpack')
+		expect((await updateUser(b.id, { agent: null }))?.agent).toBeNull()
+	})
+
+	it('validates the handle format and normalises case', () => {
+		expect(validateCreateUser({ name: 'x', pin: '123456', agent: ' Void ' }).agent).toBe('void')
+		for (const bad of ['1abc', 'has space', 'a'.repeat(33), '', 'ünï']) {
+			expect(() => validateCreateUser({ name: 'x', pin: '123456', agent: bad })).toThrow()
+		}
+		expect(validateUpdateUser({ agent: null }).agent).toBeNull()
+	})
+
+	it('records the project limit on a token and returns it with the session', async () => {
+		const user = await createUser({ name: 'a', pin: '123456', createdBy: 'system' })
+		const { token, secret } = await createApiToken({
+			userId: user.id,
+			label: 'p',
+			createdBy: 'system',
+			projectId: 'game',
+		})
+		expect(token.projectId).toBe('game')
+		expect((await findSessionByToken(secret))?.projectId).toBe('game')
+		const open = await createApiToken({ userId: user.id, label: 'o', createdBy: 'system' })
+		expect((await findSessionByToken(open.secret))?.projectId).toBeNull()
 	})
 })

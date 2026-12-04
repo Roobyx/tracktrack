@@ -1,9 +1,10 @@
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+	API_TOKEN_PREFIX,
 	deleteSession,
 	findSessionByToken,
 	findUserById,
@@ -127,7 +128,7 @@ import {
 	translateSingleTask,
 } from './ai-translate'
 import { resolveEnvFilePath } from './env-file'
-import { type AuthState, handleJsonRpc } from './mcp-handler.js'
+import { type AuthState, handleJsonRpc, loginTokenFromResult } from './mcp-handler.js'
 
 export const BOOTSTRAP_ADMIN_NAME = 'admin'
 const BOOTSTRAP_PIN_LENGTH = 8
@@ -340,6 +341,48 @@ export async function handleApiRequest(
 	}
 }
 
+/** Project an API token is limited to, or null (sessions and unlimited tokens). */
+async function resolveLimitedProject(request: IncomingMessage): Promise<string | null> {
+	const token = extractAuthToken(request)
+	if (!token?.startsWith(API_TOKEN_PREFIX)) return null
+	const session = await findSessionByToken(token)
+	return session?.projectId ?? null
+}
+
+/**
+ * Deny-by-default allowlist for project-limited tokens: only the project
+ * itself (read), scopes of that project, auth self-service and MCP (which
+ * enforces the same limit per tool). Everything else, including users, other
+ * projects, project/scope creation and AI settings, is refused.
+ */
+async function isAllowedForLimitedToken(
+	projectId: string,
+	request: IncomingMessage,
+	segments: string[],
+	url: URL,
+): Promise<boolean> {
+	const resource = segments[2]
+	const method = request.method ?? 'GET'
+	switch (resource) {
+		case 'auth':
+		case 'mcp':
+			return true
+		case 'projects':
+			return method === 'GET' && segments.length === 4 && segments[3] === projectId
+		case 'scopes': {
+			if (segments.length === 3) {
+				return method === 'GET' && url.searchParams.get('projectId') === projectId
+			}
+			const scope = await findScopeById(segments[3])
+			if (!scope || scope.projectId !== projectId) return false
+			// Editing or deleting the scope itself stays an admin-session job.
+			return segments.length > 4 || method === 'GET'
+		}
+		default:
+			return false
+	}
+}
+
 async function dispatchApiRequest(
 	request: IncomingMessage,
 	response: ServerResponse,
@@ -361,6 +404,17 @@ async function dispatchApiRequest(
 	}
 
 	const resource = segments[2]
+
+	const limitedProject = await resolveLimitedProject(request)
+	if (
+		limitedProject &&
+		!(await isAllowedForLimitedToken(limitedProject, request, segments, url))
+	) {
+		respondJson(response, 403, {
+			errors: [`This token is limited to project "${limitedProject}"`],
+		})
+		return
+	}
 
 	switch (resource) {
 		case 'auth':
@@ -532,6 +586,7 @@ async function handleUsers(
 					id: u.id,
 					name: u.name,
 					role: u.role,
+					agent: u.agent ?? null,
 					createdAt: u.createdAt,
 					createdBy: u.createdBy,
 				})),
@@ -546,17 +601,28 @@ async function handleUsers(
 				respondJson(response, 409, { errors: ['User with this name already exists'] })
 				return
 			}
-			const user = await svcCreateUser({
-				name: parsed.name,
-				pin: parsed.pin,
-				role: parsed.role,
-				createdBy: currentUser.id,
-			})
+			let user: Awaited<ReturnType<typeof svcCreateUser>>
+			try {
+				user = await svcCreateUser({
+					name: parsed.name,
+					pin: parsed.pin,
+					role: parsed.role,
+					agent: parsed.agent,
+					createdBy: currentUser.id,
+				})
+			} catch (error) {
+				if (error instanceof Error && error.message.startsWith('Agent handle')) {
+					respondJson(response, 409, { errors: [error.message] })
+					return
+				}
+				throw error
+			}
 			respondJson(response, 200, {
 				user: {
 					id: user.id,
 					name: user.name,
 					role: user.role,
+					agent: user.agent ?? null,
 					createdAt: user.createdAt,
 					createdBy: user.createdBy,
 				},
@@ -590,7 +656,16 @@ async function handleUsers(
 	if (request.method === 'PUT') {
 		const body = await readJsonBody(request)
 		const parsed = validateUpdateUser(body)
-		const updated = await svcUpdateUser(userId, parsed)
+		let updated: Awaited<ReturnType<typeof svcUpdateUser>>
+		try {
+			updated = await svcUpdateUser(userId, parsed)
+		} catch (error) {
+			if (error instanceof Error && error.message.startsWith('Agent handle')) {
+				respondJson(response, 409, { errors: [error.message] })
+				return
+			}
+			throw error
+		}
 		if (!updated) {
 			respondJson(response, 404, { errors: ['User not found'] })
 			return
@@ -600,6 +675,7 @@ async function handleUsers(
 				id: updated.id,
 				name: updated.name,
 				role: updated.role,
+				agent: updated.agent ?? null,
 				createdAt: updated.createdAt,
 				createdBy: updated.createdBy,
 			},
@@ -1972,27 +2048,72 @@ function respondJsonWithEtag(
 	respondJson(response, statusCode, payload)
 }
 
+const MCP_SESSION_HEADER = 'mcp-session-id'
+const DEFAULT_MCP_SESSION_HOURS = 24
+const DEFAULT_MCP_SESSION_MAX = 1000
+
+type McpConnection = { token: string | null; lastSeen: number }
+const mcpConnections = new Map<string, McpConnection>()
+
+function readPositiveIntEnv(name: string, fallback: number): number {
+	const value = Number.parseInt(process.env[name] ?? '', 10)
+	return Number.isFinite(value) && value > 0 ? value : fallback
+}
+
+function pruneMcpConnections(now: number): void {
+	const ttlMs =
+		readPositiveIntEnv('TRACKTRACK_MCP_SESSION_HOURS', DEFAULT_MCP_SESSION_HOURS) * 3_600_000
+	const max = readPositiveIntEnv('TRACKTRACK_MCP_SESSION_MAX', DEFAULT_MCP_SESSION_MAX)
+	for (const [id, connection] of mcpConnections) {
+		if (now - connection.lastSeen > ttlMs) mcpConnections.delete(id)
+	}
+	// Map keeps insertion order, so the oldest connections go first.
+	while (mcpConnections.size > max) {
+		const oldest = mcpConnections.keys().next().value
+		if (oldest === undefined) break
+		mcpConnections.delete(oldest)
+	}
+}
+
+async function resolveMcpAuth(token: string | null): Promise<AuthState | null> {
+	if (!token) return null
+	const session = await findSessionByToken(token)
+	if (!session) return null
+	const user = await findUserById(session.userId)
+	if (!user) return null
+	return { token: session.token, userId: user.id, userName: user.name, role: user.role }
+}
+
+function readMcpSessionId(request: IncomingMessage): string | null {
+	const raw = request.headers[MCP_SESSION_HEADER]
+	const value = (Array.isArray(raw) ? raw[0] : raw)?.trim()
+	return value || null
+}
+
+/**
+ * MCP over HTTP is stateless per request. A client that configures a token
+ * header is authenticated on every call. For clients that use the `login` tool,
+ * the server remembers the login per MCP connection: it issues an
+ * `Mcp-Session-Id` on initialize (or on login if the client has none yet),
+ * binds a successful login to that id, and authenticates later calls that echo
+ * the id. A configured token header always wins over a bound login.
+ */
 export async function handleMcp(request: IncomingMessage, response: ServerResponse): Promise<void> {
 	if (request.method !== 'POST') {
 		respondJson(response, 405, { errors: ['Method not allowed'] })
 		return
 	}
 
-	const token = extractAuthToken(request)
-	let auth: AuthState | null = null
-	if (token) {
-		const session = await findSessionByToken(token)
-		if (session) {
-			const user = await findUserById(session.userId)
-			if (user) {
-				auth = {
-					token: session.token,
-					userId: user.id,
-					userName: user.name,
-					role: user.role,
-				}
-			}
-		}
+	const now = Date.now()
+	const headerToken = extractAuthToken(request)
+	let connectionId = readMcpSessionId(request)
+	const connection = connectionId ? mcpConnections.get(connectionId) : undefined
+	if (connection) connection.lastSeen = now
+
+	const auth = await resolveMcpAuth(headerToken ?? connection?.token ?? null)
+	if (!auth && connectionId && connection?.token) {
+		// The bound login expired or was revoked: forget it.
+		connection.token = null
 	}
 
 	let message: Record<string, unknown>
@@ -2008,5 +2129,22 @@ export async function handleMcp(request: IncomingMessage, response: ServerRespon
 	}
 
 	const result = await handleJsonRpc(message, auth)
+
+	if (message.method === 'initialize' && !connectionId) {
+		connectionId = randomUUID()
+		mcpConnections.set(connectionId, { token: null, lastSeen: now })
+		response.setHeader('Mcp-Session-Id', connectionId)
+		pruneMcpConnections(now)
+	}
+	const loginToken = loginTokenFromResult(message, result)
+	if (loginToken) {
+		if (!connectionId || !mcpConnections.has(connectionId)) {
+			connectionId = randomUUID()
+			response.setHeader('Mcp-Session-Id', connectionId)
+		}
+		mcpConnections.set(connectionId, { token: loginToken, lastSeen: now })
+		pruneMcpConnections(now)
+	}
+
 	respondJson(response, 200, result)
 }

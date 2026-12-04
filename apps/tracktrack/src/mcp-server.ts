@@ -1,8 +1,8 @@
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { findSessionByToken, findUserById, login as svcLogin } from '@m2/track-service/src/auth'
+import { findSessionByToken, findUserById } from '@m2/track-service/src/auth'
 import { loadTrackTrackEnv } from '../server/env-file.ts'
-import { type AuthState, handleJsonRpc } from '../server/mcp-handler.ts'
+import { type AuthState, handleJsonRpc, loginTokenFromResult } from '../server/mcp-handler.ts'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const workspaceRoot = resolve(__dirname, '../..')
@@ -19,6 +19,19 @@ let authUserId: string | null = null
 let authUserName: string | null = null
 let authRole: string | null = null
 
+/** Adopts a session or API token as this connection's identity. */
+async function adoptToken(token: string): Promise<boolean> {
+	const session = await findSessionByToken(token)
+	if (!session) return false
+	const user = await findUserById(session.userId)
+	if (!user) return false
+	authToken = token
+	authUserId = user.id
+	authUserName = user.name
+	authRole = user.role
+	return true
+}
+
 /**
  * Non-interactive auth: when TRACKTRACK_TOKEN holds an API token (or session
  * token), authenticate with it so the client never has to call `login`.
@@ -28,19 +41,11 @@ async function authenticateFromEnv(): Promise<void> {
 	if (authToken) return
 	const envToken = process.env.TRACKTRACK_TOKEN?.trim()
 	if (!envToken) return
-	const session = await findSessionByToken(envToken)
-	if (!session) {
+	if (!(await adoptToken(envToken))) {
 		console.error(
 			'[mcp] TRACKTRACK_TOKEN is invalid, revoked or expired; falling back to login',
 		)
-		return
 	}
-	const user = await findUserById(session.userId)
-	if (!user) return
-	authToken = envToken
-	authUserId = user.id
-	authUserName = user.name
-	authRole = user.role
 }
 
 function getAuthState(): AuthState | null {
@@ -51,35 +56,12 @@ function getAuthState(): AuthState | null {
 }
 
 async function processMessage(message: Record<string, unknown>): Promise<void> {
-	if (
-		message.method === 'tools/call' &&
-		typeof message.params === 'object' &&
-		message.params !== null
-	) {
-		const params = message.params as Record<string, unknown>
-		if (
-			params.name === 'login' &&
-			typeof params.arguments === 'object' &&
-			params.arguments !== null
-		) {
-			const args = params.arguments as Record<string, unknown>
-			const name = typeof args.name === 'string' ? args.name.trim() : ''
-			const pin = typeof args.pin === 'string' ? args.pin.trim() : ''
-			if (name && pin) {
-				const result = await svcLogin(name, pin)
-				if (result) {
-					authToken = result.session.token
-					authUserId = result.user.id
-					authUserName = result.user.name
-					authRole = result.user.role
-				}
-			}
-		}
-	}
-
 	await authenticateFromEnv()
-	const auth = getAuthState()
-	const response = await handleJsonRpc(message, auth)
+	const response = await handleJsonRpc(message, getAuthState())
+	// A successful `login` tool call becomes this connection's identity. The
+	// token comes from the tool result, so login runs exactly once.
+	const loginToken = loginTokenFromResult(message, response)
+	if (loginToken) await adoptToken(loginToken)
 	if (Object.keys(response).length > 0) {
 		process.stdout.write(`${JSON.stringify(response)}\n`)
 	}

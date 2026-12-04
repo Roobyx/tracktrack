@@ -16,16 +16,29 @@ export const UserSchema = z.object({
 	createdBy: z.string(),
 })
 
+export const AGENT_HANDLE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/
+
+export const AgentHandleSchema = z
+	.string()
+	.trim()
+	.toLowerCase()
+	.regex(
+		AGENT_HANDLE_PATTERN,
+		'agent must be 1-32 chars: lowercase letters, digits and dashes, starting with a letter',
+	)
+
 export const CreateUserSchema = z.object({
 	name: z.string().min(1),
 	pin: z.string().min(6),
 	role: z.enum(['admin', 'user']).optional(),
+	agent: AgentHandleSchema.nullable().optional(),
 })
 
 export const UpdateUserSchema = z.object({
 	name: z.string().min(1).optional(),
 	pin: z.string().min(6).optional(),
 	role: z.enum(['admin', 'user']).optional(),
+	agent: AgentHandleSchema.nullable().optional(),
 })
 
 export const ScopeSchema = z.object({

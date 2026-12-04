@@ -1,8 +1,8 @@
-import { findSessionByToken } from '@m2/track-service/src/auth'
+import { findSessionByToken, findUserById } from '@m2/track-service/src/auth'
 import { createBoard, getBoards, softDeleteBoard, updateBoard } from '@m2/track-service/src/boards'
 import { BoardNotFoundError, DuplicateBoardError } from '@m2/track-service/src/errors'
 import { createProjectWithDefaultScope, getProjects } from '@m2/track-service/src/projects'
-import { addScopeTag, getScopes } from '@m2/track-service/src/scopes'
+import { addScopeTag, findScopeById, getScopes } from '@m2/track-service/src/scopes'
 import {
 	batchUpdateTasks,
 	createTaskWithNumber,
@@ -41,7 +41,29 @@ export type AuthState = {
 	role: string
 }
 
+/** Tools a project-limited token may call without naming a scope (results are filtered). */
+const UNSCOPED_TOOLS_FOR_LIMITED_TOKENS = new Set(['whoami', 'list_scopes', 'list_projects'])
+
 export type JsonRpcRequest = Record<string, unknown>
+
+/** Token returned by a successful `login` tool result, or null. */
+export function loginTokenFromResult(
+	message: Record<string, unknown>,
+	result: Record<string, unknown>,
+): string | null {
+	const params = message.params as Record<string, unknown> | undefined
+	if (message.method !== 'tools/call' || params?.name !== 'login') return null
+	const payload = result.result as
+		| { isError?: boolean; content?: Array<{ text?: string }> }
+		| undefined
+	if (!payload || payload.isError) return null
+	try {
+		const parsed = JSON.parse(payload.content?.[0]?.text ?? '') as { token?: unknown }
+		return typeof parsed.token === 'string' ? parsed.token : null
+	} catch {
+		return null
+	}
+}
 
 export function buildTools() {
 	return [
@@ -56,6 +78,12 @@ export function buildTools() {
 				},
 				required: ['name', 'pin'],
 			},
+		},
+		{
+			name: 'whoami',
+			description:
+				'Return the authenticated identity: { userId, name, role, agent, projectId }. "agent" is the handle of an AI agent user (e.g. "void", "packpack"), null for humans. "projectId" is set when the API token is limited to one project, otherwise null. Use it to confirm which account and limits a configured token carries',
+			inputSchema: { type: 'object', properties: {}, required: [] },
 		},
 		{
 			name: 'list_projects',
@@ -369,7 +397,9 @@ function mcpSuccess(data: unknown) {
 	return { content: [{ type: 'text', text: JSON.stringify(data) }], isError: false }
 }
 
-async function ensureAuth(auth: AuthState | null): Promise<{ userId: string }> {
+async function ensureAuth(
+	auth: AuthState | null,
+): Promise<{ userId: string; projectId: string | null }> {
 	if (!auth) {
 		throw new Error('Not authenticated. Call login first.')
 	}
@@ -377,7 +407,27 @@ async function ensureAuth(auth: AuthState | null): Promise<{ userId: string }> {
 	if (!session) {
 		throw new Error('Session expired. Call login again.')
 	}
-	return { userId: session.userId }
+	return { userId: session.userId, projectId: session.projectId ?? null }
+}
+
+/**
+ * Project-limited tokens may only touch scopes of their project. Anything that
+ * is not scope-addressed is refused (deny by default) except the allowlisted
+ * listing tools, whose results are filtered by the cases themselves. The same
+ * message covers unknown and foreign scopes so a token cannot probe other
+ * projects for existence.
+ */
+async function assertWithinProjectLimit(
+	toolName: string,
+	args: Record<string, unknown>,
+	projectId: string,
+): Promise<void> {
+	if (UNSCOPED_TOOLS_FOR_LIMITED_TOKENS.has(toolName)) return
+	const refusal = `This token is limited to project "${projectId}" and cannot use this tool or scope`
+	const scopeId = parseScopeId(args)
+	if (!scopeId) throw new Error(refusal)
+	const scope = await findScopeById(scopeId)
+	if (!scope || scope.projectId !== projectId) throw new Error(refusal)
 }
 
 function parseScopeId(args: Record<string, unknown>): string | null {
@@ -429,7 +479,26 @@ export async function handleToolCall(
 	args: Record<string, unknown>,
 	auth: AuthState | null,
 ): Promise<unknown> {
+	let callerProject: string | null = null
+	if (name !== 'login' && auth) {
+		callerProject = (await ensureAuth(auth)).projectId
+		if (callerProject) await assertWithinProjectLimit(name, args, callerProject)
+	}
+
 	switch (name) {
+		case 'whoami': {
+			const { userId, projectId } = await ensureAuth(auth)
+			const user = await findUserById(userId)
+			if (!user) return mcpError('User not found')
+			return mcpSuccess({
+				userId: user.id,
+				name: user.name,
+				role: user.role,
+				agent: user.agent ?? null,
+				projectId,
+			})
+		}
+
 		case 'login': {
 			const userName = typeof args.name === 'string' ? args.name.trim() : ''
 			const pin = typeof args.pin === 'string' ? args.pin.trim() : ''
@@ -450,7 +519,9 @@ export async function handleToolCall(
 
 		case 'list_projects': {
 			await ensureAuth(auth)
-			const projects = await getProjects()
+			const projects = (await getProjects()).filter(
+				(p) => callerProject === null || p.id === callerProject,
+			)
 			return mcpSuccess({ projects })
 		}
 
@@ -459,6 +530,7 @@ export async function handleToolCall(
 				return mcpError('Admin access required')
 			}
 			const { userId } = await ensureAuth(auth)
+			if (callerProject) return mcpError('A project-limited token cannot create projects')
 			const projectId = typeof args.id === 'string' ? args.id.trim() : ''
 			const name = typeof args.name === 'string' ? args.name.trim() : ''
 			if (!projectId || !name) {
@@ -489,7 +561,10 @@ export async function handleToolCall(
 				typeof args.projectId === 'string' && args.projectId.trim()
 					? args.projectId.trim()
 					: undefined
-			const scopes = await getScopes(projectId)
+			if (callerProject && projectId !== undefined && projectId !== callerProject) {
+				return mcpSuccess({ scopes: [] })
+			}
+			const scopes = await getScopes(callerProject ?? projectId)
 			return mcpSuccess({ scopes })
 		}
 

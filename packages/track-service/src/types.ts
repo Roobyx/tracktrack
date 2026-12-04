@@ -8,6 +8,8 @@ export type User = {
 	name: string
 	pin: string | StoredPinHash
 	role: 'admin' | 'user'
+	/** Short handle for AI agents (e.g. "void"); null/absent for humans. Unique. */
+	agent?: string | null
 	createdAt: string
 	createdBy: string
 }
@@ -135,6 +137,8 @@ export type Session = {
 	userId: string
 	createdAt: string
 	expiresAt: string
+	/** Set for API tokens limited to one project; absent for ordinary sessions. */
+	projectId?: string | null
 }
 
 /**
@@ -150,6 +154,8 @@ export type ApiToken = {
 	tokenHash: string
 	createdAt: string
 	createdBy: string
+	/** When set, the token may only touch scopes of this project. */
+	projectId?: string | null
 	/** ISO date, or null when the token never expires. */
 	expiresAt: string | null
 	lastUsedAt: string | null

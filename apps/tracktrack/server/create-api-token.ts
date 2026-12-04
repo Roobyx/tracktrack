@@ -8,8 +8,11 @@ import {
 	getApiTokens,
 	getUsers,
 	revokeApiToken,
+	updateUser,
 } from '@m2/track-service/src/auth'
+import { findProjectById } from '@m2/track-service/src/projects'
 import { initStorage } from '@m2/track-service/src/storage/index'
+import { AgentHandleSchema } from '@m2/track-service/src/validation'
 import { loadTrackTrackEnv } from './env-file'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -42,8 +45,9 @@ async function listTokens(): Promise<void> {
 	for (const token of tokens) {
 		const user = users.find((u) => u.id === token.userId)
 		const state = token.revokedAt ? 'revoked' : (token.expiresAt ?? 'never expires')
+		const limit = token.projectId ? `project ${token.projectId}` : 'all projects'
 		console.log(
-			`${token.id}  ${token.prefix}…  ${user?.name ?? token.userId}  "${token.label}"  ${state}  last used: ${token.lastUsedAt ?? 'never'}`,
+			`${token.id}  ${token.prefix}…  ${user?.name ?? token.userId}  "${token.label}"  ${state}  ${limit}  last used: ${token.lastUsedAt ?? 'never'}`,
 		)
 	}
 }
@@ -68,7 +72,7 @@ async function run(): Promise<void> {
 	const label = readArgValue('--label')
 	if (!userName || !label) {
 		fail(
-			'usage: create:token --user <name> --label <label> [--expires-days N] [--create-user]\n       create:token --list | --revoke <id>',
+			'usage: create:token --user <name> --label <label> [--expires-days N] [--project <id>] [--agent <handle>] [--create-user]\n       create:token --list | --revoke <id>',
 		)
 	}
 
@@ -77,6 +81,16 @@ async function run(): Promise<void> {
 	if (expiresInDays !== undefined && !(Number.isFinite(expiresInDays) && expiresInDays >= 0)) {
 		fail('--expires-days must be a non-negative integer (0 = never expires)')
 	}
+
+	const projectId = readArgValue('--project')
+	if (projectId !== undefined && !(await findProjectById(projectId))) {
+		fail(`project "${projectId}" not found`)
+	}
+	const agentRaw = readArgValue('--agent')
+	const agentParsed = agentRaw === undefined ? undefined : AgentHandleSchema.safeParse(agentRaw)
+	if (agentParsed && !agentParsed.success)
+		fail(agentParsed.error.issues[0]?.message ?? 'invalid --agent')
+	const agent = agentParsed?.success ? agentParsed.data : undefined
 
 	let user = await findUserByName(userName)
 	if (!user) {
@@ -88,9 +102,15 @@ async function run(): Promise<void> {
 			name: userName,
 			pin: randomBytes(AGENT_PIN_BYTES).toString('hex'),
 			role: 'user',
+			agent,
 			createdBy: CLI_ACTOR,
 		})
 		console.log(`[api-token] created non-admin user "${userName}"`)
+	}
+
+	if (agent && !user.agent) {
+		user = (await updateUser(user.id, { agent })) ?? user
+		console.log(`[api-token] set agent handle "${agent}" on "${user.name}"`)
 	}
 
 	const { token, secret } = await createApiToken({
@@ -98,9 +118,11 @@ async function run(): Promise<void> {
 		label,
 		createdBy: CLI_ACTOR,
 		expiresInDays,
+		projectId,
 	})
 	console.log(`[api-token] id ${token.id} for "${user.name}" (${label})`)
 	console.log(`[api-token] expires: ${token.expiresAt ?? 'never'}`)
+	console.log(`[api-token] limited to: ${token.projectId ?? 'all projects'}`)
 	console.log('[api-token] secret (shown once, store it as TRACKTRACK_TOKEN or a Bearer header):')
 	console.log(secret)
 }

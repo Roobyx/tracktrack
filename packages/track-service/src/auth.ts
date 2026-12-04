@@ -48,6 +48,7 @@ export type CreateUserAccountInput = {
 	name: string
 	pin: string
 	role?: 'admin' | 'user'
+	agent?: string | null
 	createdBy: string
 }
 
@@ -97,17 +98,31 @@ export async function findUserById(id: string): Promise<User | null> {
 	return users.find((u) => u.id === id) ?? null
 }
 
+function assertAgentHandleFree(users: User[], agent: string | null | undefined, selfId?: string) {
+	if (!agent) return
+	if (users.some((u) => u.id !== selfId && u.agent?.toLowerCase() === agent.toLowerCase())) {
+		throw new Error(`Agent handle "${agent}" is already used by another user`)
+	}
+}
+
+export async function findUserByAgent(agent: string): Promise<User | null> {
+	const users = await getUsers()
+	return users.find((u) => u.agent?.toLowerCase() === agent.toLowerCase()) ?? null
+}
+
 export async function createUser(input: CreateUserAccountInput): Promise<User> {
 	return withKeyLock('users.json', () =>
 		retryOnConflict(async () => {
 			const { data, etag } = await readJsonFileWithEtag<User[]>(USERS_PATH)
 			const users = data ?? []
 			const now = new Date().toISOString()
+			assertAgentHandleFree(users, input.agent)
 			const user: User = {
 				id: randomUUID(),
 				name: input.name,
 				pin: hashPin(input.pin),
 				role: input.role ?? 'user',
+				agent: input.agent ?? null,
 				createdAt: now,
 				createdBy: input.createdBy,
 			}
@@ -120,7 +135,7 @@ export async function createUser(input: CreateUserAccountInput): Promise<User> {
 
 export async function updateUser(
 	id: string,
-	updates: { name?: string; pin?: string; role?: 'admin' | 'user' },
+	updates: { name?: string; pin?: string; role?: 'admin' | 'user'; agent?: string | null },
 ): Promise<User | null> {
 	return withKeyLock('users.json', () =>
 		retryOnConflict(async () => {
@@ -132,6 +147,10 @@ export async function updateUser(
 			if (updates.name !== undefined) user.name = updates.name
 			if (updates.pin !== undefined) user.pin = hashPin(updates.pin)
 			if (updates.role !== undefined) user.role = updates.role
+			if (updates.agent !== undefined) {
+				assertAgentHandleFree(users, updates.agent, id)
+				user.agent = updates.agent
+			}
 			users[index] = user
 			await writeJsonFile(USERS_PATH, users, { ifMatch: etag ?? undefined })
 			return user
@@ -293,6 +312,8 @@ export type CreateApiTokenInput = {
 	createdBy: string
 	/** Days until expiry; omit to use TRACKTRACK_API_TOKEN_DAYS (0 = never). */
 	expiresInDays?: number
+	/** Limit the token to the scopes of one project. The caller must verify it exists. */
+	projectId?: string | null
 }
 
 /** Creates a token for an existing user. `secret` is returned once and never stored. */
@@ -314,6 +335,7 @@ export async function createApiToken(
 		label,
 		prefix: secret.slice(0, API_TOKEN_PREFIX.length + API_TOKEN_DISPLAY_PREFIX_LENGTH),
 		tokenHash: hashApiToken(secret),
+		projectId: input.projectId ?? null,
 		createdAt: now.toISOString(),
 		createdBy: input.createdBy,
 		expiresAt:
@@ -362,6 +384,7 @@ async function findApiTokenSession(secret: string): Promise<Session | null> {
 		userId: token.userId,
 		createdAt: token.createdAt,
 		expiresAt: token.expiresAt ?? NEVER_EXPIRES_ISO,
+		projectId: token.projectId ?? null,
 	}
 }
 

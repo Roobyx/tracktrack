@@ -285,10 +285,12 @@ export const api = {
 		request<{ ok: boolean }>(`/scopes/${scopeId}`, { method: 'DELETE' }),
 
 	getUsers: () => request<{ users: User[] }>('/users').then((r) => r.users),
-	createUser: (data: { name: string; pin: string; role?: string }) =>
+	createUser: (data: { name: string; pin: string; role?: string; agent?: string | null }) =>
 		request('/users', { method: 'POST', body: JSON.stringify(data) }),
-	updateUser: (id: string, data: { name?: string; pin?: string; role?: string }) =>
-		request(`/users/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+	updateUser: (
+		id: string,
+		data: { name?: string; pin?: string; role?: string; agent?: string | null },
+	) => request(`/users/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
 	deleteUser: (id: string) => request(`/users/${id}`, { method: 'DELETE' }),
 
 	createTag: (scopeId: string, name: string) =>

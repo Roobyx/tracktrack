@@ -1,0 +1,258 @@
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { createApiToken, createUser, revokeApiToken } from '@m2/track-service/src/auth'
+import { createProjectWithDefaultScope, defaultScopeIdFor } from '@m2/track-service/src/projects'
+import { SqliteStorageAdapter, setStorageAdapter } from '@m2/track-service/src/storage/index.ts'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { handleApiRequest, handleMcp } from './routes.ts'
+
+type RpcResult = {
+	status: number
+	sessionId: string | null
+	text: string
+	isError: boolean
+	json: Record<string, unknown>
+}
+
+let mcpServer: Server
+let apiServer: Server
+let mcpBase = ''
+let apiBase = ''
+
+function listen(server: Server): Promise<string> {
+	return new Promise((resolve) => {
+		server.listen(0, '127.0.0.1', () => {
+			resolve(`http://127.0.0.1:${(server.address() as AddressInfo).port}`)
+		})
+	})
+}
+
+async function rpc(
+	method: string,
+	params: Record<string, unknown> | undefined,
+	headers: Record<string, string> = {},
+): Promise<RpcResult> {
+	const response = await fetch(`${mcpBase}/mcp`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', ...headers },
+		body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+	})
+	const body = (await response.json()) as Record<string, unknown>
+	const result = body.result as
+		| { isError?: boolean; content?: Array<{ text?: string }> }
+		| undefined
+	const text = result?.content?.[0]?.text ?? ''
+	let json: Record<string, unknown> = {}
+	try {
+		json = JSON.parse(text) as Record<string, unknown>
+	} catch {
+		// not a tool result
+	}
+	return {
+		status: response.status,
+		sessionId: response.headers.get('mcp-session-id'),
+		text,
+		isError: result?.isError === true,
+		json,
+	}
+}
+
+function call(name: string, args: Record<string, unknown>, headers: Record<string, string> = {}) {
+	return rpc('tools/call', { name, arguments: args }, headers)
+}
+
+let agentSecret = ''
+let limitedSecret = ''
+let adminSecret = ''
+const gameScope = defaultScopeIdFor('game')
+const otherScope = defaultScopeIdFor('other')
+
+beforeEach(async () => {
+	setStorageAdapter(new SqliteStorageAdapter(':memory:'))
+	mcpServer = createServer((req, res) => void handleMcp(req, res))
+	apiServer = createServer((req, res) => void handleApiRequest(req, res))
+	mcpBase = await listen(mcpServer)
+	apiBase = await listen(apiServer)
+
+	const admin = await createUser({
+		name: 'boss',
+		pin: '123456',
+		role: 'admin',
+		createdBy: 'test',
+	})
+	const agent = await createUser({
+		name: 'void-agent',
+		pin: 'abcdef',
+		agent: 'void',
+		createdBy: 'test',
+	})
+	for (const id of ['game', 'other']) {
+		await createProjectWithDefaultScope(
+			{ id, name: id, createdBy: admin.id, createdAt: new Date().toISOString() },
+			admin.id,
+		)
+	}
+	agentSecret = (await createApiToken({ userId: agent.id, label: 'void', createdBy: 'test' }))
+		.secret
+	limitedSecret = (
+		await createApiToken({
+			userId: agent.id,
+			label: 'void-game',
+			createdBy: 'test',
+			projectId: 'game',
+		})
+	).secret
+	adminSecret = (await createApiToken({ userId: admin.id, label: 'admin', createdBy: 'test' }))
+		.secret
+})
+
+afterEach(async () => {
+	await Promise.all([
+		new Promise((resolve) => mcpServer.close(resolve)),
+		new Promise((resolve) => apiServer.close(resolve)),
+	])
+})
+
+describe('configured token (no login)', () => {
+	it('authenticates two tool calls in a row over X-TrackTrack-Token', async () => {
+		const headers = { 'X-TrackTrack-Token': agentSecret }
+		const first = await call('list_scopes', {}, headers)
+		expect(first.isError).toBe(false)
+		expect(Array.isArray(first.json.scopes)).toBe(true)
+		const second = await call('whoami', {}, headers)
+		expect(second.isError).toBe(false)
+		expect(second.json).toMatchObject({ name: 'void-agent', role: 'user', agent: 'void' })
+	})
+
+	it('also accepts Authorization: Bearer', async () => {
+		const result = await call('whoami', {}, { Authorization: `Bearer ${agentSecret}` })
+		expect(result.json.name).toBe('void-agent')
+	})
+
+	it('reports null agent for humans and the project limit for limited tokens', async () => {
+		const human = await call('whoami', {}, { Authorization: `Bearer ${adminSecret}` })
+		expect(human.json).toMatchObject({
+			name: 'boss',
+			role: 'admin',
+			agent: null,
+			projectId: null,
+		})
+		const limited = await call('whoami', {}, { Authorization: `Bearer ${limitedSecret}` })
+		expect(limited.json.projectId).toBe('game')
+	})
+
+	it('rejects a revoked token on the next call', async () => {
+		const headers = { 'X-TrackTrack-Token': agentSecret }
+		expect((await call('whoami', {}, headers)).isError).toBe(false)
+		const { getApiTokens } = await import('@m2/track-service/src/auth')
+		const tokens = await getApiTokens()
+		for (const token of tokens) await revokeApiToken(token.id)
+		const after = await call('whoami', {}, headers)
+		expect(after.isError).toBe(true)
+	})
+})
+
+describe('login over HTTP MCP (regression: session lost between calls)', () => {
+	it('keeps the login for later calls that echo Mcp-Session-Id', async () => {
+		const init = await rpc('initialize', {})
+		expect(init.sessionId).toBeTruthy()
+		const session = { 'Mcp-Session-Id': init.sessionId as string }
+
+		const login = await call('login', { name: 'void-agent', pin: 'abcdef' }, session)
+		expect(login.isError).toBe(false)
+
+		const first = await call('list_scopes', {}, session)
+		expect(first.isError).toBe(false)
+		const second = await call('whoami', {}, session)
+		expect(second.json).toMatchObject({ name: 'void-agent', agent: 'void' })
+	})
+
+	it('issues a session id on login when the client has none yet', async () => {
+		const login = await call('login', { name: 'void-agent', pin: 'abcdef' })
+		expect(login.sessionId).toBeTruthy()
+		const next = await call('whoami', {}, { 'Mcp-Session-Id': login.sessionId as string })
+		expect(next.isError).toBe(false)
+	})
+
+	it('does not leak a login into a connection without that session id', async () => {
+		await call('login', { name: 'void-agent', pin: 'abcdef' })
+		const stranger = await call('whoami', {})
+		expect(stranger.isError).toBe(true)
+		expect(stranger.text).toContain('Not authenticated')
+	})
+
+	it('keeps working with the old shape: login token sent as a header', async () => {
+		const login = await call('login', { name: 'void-agent', pin: 'abcdef' })
+		const token = (login.json as { token: string }).token
+		const result = await call(
+			'list_tasks',
+			{ scopeId: gameScope },
+			{ Authorization: `Bearer ${token}` },
+		)
+		expect(result.isError).toBe(false)
+	})
+})
+
+describe('project-limited tokens (MCP)', () => {
+	const headers = () => ({ 'X-TrackTrack-Token': limitedSecret })
+
+	it('can use tools inside its project', async () => {
+		const result = await call('list_tasks', { scopeId: gameScope }, headers())
+		expect(result.isError).toBe(false)
+	})
+
+	it('is refused outside its project, identically for foreign and unknown scopes', async () => {
+		const foreign = await call('list_tasks', { scopeId: otherScope }, headers())
+		const unknown = await call('list_tasks', { scopeId: 'does-not-exist' }, headers())
+		expect(foreign.isError).toBe(true)
+		expect(foreign.text).toContain('limited to project')
+		expect(unknown.text).toBe(foreign.text)
+	})
+
+	it('refuses tools that are not scope-addressed and project creation', async () => {
+		const noScope = await call('create_board', { name: 'x' }, headers())
+		expect(noScope.isError).toBe(true)
+		const create = await call('create_project', { id: 'new', name: 'New' }, headers())
+		expect(create.isError).toBe(true)
+	})
+
+	it('filters project and scope listings to its project', async () => {
+		const projects = await call('list_projects', {}, headers())
+		expect((projects.json.projects as Array<{ id: string }>).map((p) => p.id)).toEqual(['game'])
+		const scopes = await call('list_scopes', {}, headers())
+		expect(
+			(scopes.json.scopes as Array<{ projectId: string }>).every(
+				(s) => s.projectId === 'game',
+			),
+		).toBe(true)
+		const other = await call('list_scopes', { projectId: 'other' }, headers())
+		expect(other.json.scopes).toEqual([])
+	})
+})
+
+describe('project-limited tokens (REST)', () => {
+	async function get(path: string, secret: string) {
+		return fetch(`${apiBase}/api/tracktrack${path}`, {
+			headers: { 'X-TrackTrack-Token': secret },
+		})
+	}
+
+	it('allows its own project and scope', async () => {
+		expect((await get('/projects/game', limitedSecret)).status).toBe(200)
+		expect((await get('/scopes?projectId=game', limitedSecret)).status).toBe(200)
+		expect((await get(`/scopes/${gameScope}/tasks`, limitedSecret)).status).toBe(200)
+	})
+
+	it('refuses other projects, unfiltered listings and user administration', async () => {
+		expect((await get('/projects/other', limitedSecret)).status).toBe(403)
+		expect((await get('/projects', limitedSecret)).status).toBe(403)
+		expect((await get('/scopes', limitedSecret)).status).toBe(403)
+		expect((await get(`/scopes/${otherScope}/tasks`, limitedSecret)).status).toBe(403)
+		expect((await get('/users', limitedSecret)).status).toBe(403)
+	})
+
+	it('leaves unlimited tokens unaffected', async () => {
+		expect((await get(`/scopes/${otherScope}/tasks`, agentSecret)).status).toBe(200)
+		expect((await get('/users', adminSecret)).status).toBe(200)
+	})
+})

@@ -180,7 +180,8 @@ Agents should not use a name + PIN. Create a long-lived, revocable token for a
 dedicated non-admin user and give it to the agent:
 
 ```bash
-pnpm create:token --user void-agent --label "void on workstation" --create-user
+pnpm create:token --user void-agent --label "void on workstation" --create-user --agent void
+pnpm create:token --user void-agent --label "void, game only" --project game
 pnpm create:token --list
 pnpm create:token --revoke <id>
 ```
@@ -192,13 +193,35 @@ in the environment of the stdio MCP (`pnpm mcp`), which then needs no `login`
 call. Defaults: `TRACKTRACK_API_TOKEN_DAYS` (0 = never expires) and
 `TRACKTRACK_API_TOKEN_TOUCH_MINUTES`.
 
+**Agent handle.** A user can carry an optional `agent` handle (1-32 chars,
+lowercase letters, digits and dashes, starting with a letter; unique), e.g.
+`void` or `packpack`. Humans have none. Admins set it in Settings > Users, via
+`POST /users` / `PUT /users/:id` (`agent`, `null` clears) or `create:token --agent`.
+
+**Project-limited tokens.** `create:token --project <id>` limits a token to the
+scopes of one project. On REST it may read that project, list scopes with
+`?projectId=<id>` and use scopes of that project; everything else (other
+projects, user administration, creating projects or scopes, AI settings) is
+refused with 403. On MCP every scope-addressed tool is checked, listings are
+filtered, `create_project` is refused, and foreign and unknown scopes produce the
+same error so a token cannot probe for other projects.
+
 ## MCP
 
 - stdio: `pnpm mcp` (set `TRACKTRACK_TOKEN` to skip `login`)
 - HTTP: `POST http://<host>:4358/` (or `TRACKTRACK_MCP_PORT`), stateless
   JSON-RPC reusing the API's MCP handler. Authenticate with `Authorization:
-  Bearer <session token>` or `X-TrackTrack-Token: <session token>`, or use the
-  `login` tool.
+  Bearer <token>` or `X-TrackTrack-Token: <token>` (a session or an API token;
+  a configured token needs no `login`), or use the `login` tool.
+- Login over HTTP is bound to the MCP connection: the server returns an
+  `Mcp-Session-Id` header on `initialize` (or on `login` if the client has none),
+  and later calls that echo it are authenticated as the logged-in user. A
+  configured token header always wins. Without the id (stateless clients) the
+  token returned by `login` must be sent as a header. Bound logins expire after
+  `TRACKTRACK_MCP_SESSION_HOURS` (default 24) of inactivity; at most
+  `TRACKTRACK_MCP_SESSION_MAX` (default 1000) are kept.
+- `whoami` returns `{ userId, name, role, agent, projectId }`: the identity and
+  project limit of the credential in use.
 
 ## Related repos
 

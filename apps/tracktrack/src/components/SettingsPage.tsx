@@ -1,6 +1,6 @@
 import { html } from 'htm/preact'
 import { useEffect, useState } from 'preact/hooks'
-import { api, type AiProvider, logout } from '../api/client'
+import { type AiProvider, api, logout } from '../api/client'
 import {
 	type Accent,
 	accent,
@@ -699,11 +699,12 @@ function AiSection() {
 
 function UsersSection() {
 	const [users, setUsers] = useState<
-		Array<{ id: string; name: string; role: string; createdAt: string }>
+		Array<{ id: string; name: string; role: string; agent: string | null; createdAt: string }>
 	>([])
 	const [newName, setNewName] = useState('')
 	const [newPin, setNewPin] = useState('')
 	const [newRole, setNewRole] = useState<'admin' | 'user'>('user')
+	const [newAgent, setNewAgent] = useState('')
 	const [busy, setBusy] = useState(false)
 	const [error, setError] = useState('')
 
@@ -716,7 +717,13 @@ function UsersSection() {
 		try {
 			const data = await api.getUsers()
 			setUsers(
-				data.map((u) => ({ id: u.id, name: u.name, role: u.role, createdAt: u.createdAt })),
+				data.map((u) => ({
+					id: u.id,
+					name: u.name,
+					role: u.role,
+					agent: u.agent ?? null,
+					createdAt: u.createdAt,
+				})),
 			)
 		} catch (err) {
 			setError(err instanceof Error ? err.message : 'Failed to load users')
@@ -729,9 +736,15 @@ function UsersSection() {
 		setBusy(true)
 		setError('')
 		try {
-			await api.createUser({ name: newName.trim(), pin: newPin.trim(), role: newRole })
+			await api.createUser({
+				name: newName.trim(),
+				pin: newPin.trim(),
+				role: newRole,
+				agent: newAgent.trim() || null,
+			})
 			setNewName('')
 			setNewPin('')
+			setNewAgent('')
 			await reload()
 			toast('good', `User "${newName.trim()}" created`)
 		} catch (err) {
@@ -756,6 +769,22 @@ function UsersSection() {
 		}
 	}
 
+	async function changeAgent(id: string, current: string | null, value: string) {
+		const next = value.trim() || null
+		if (next === current) return
+		setBusy(true)
+		setError('')
+		try {
+			await api.updateUser(id, { agent: next })
+			toast('good', next ? `Agent handle set to "${next}"` : 'Agent handle cleared')
+		} catch (err) {
+			setError(err instanceof Error ? err.message : 'Failed to update agent handle')
+		} finally {
+			await reload()
+			setBusy(false)
+		}
+	}
+
 	async function changeRole(id: string, role: string) {
 		setBusy(true)
 		setError('')
@@ -774,7 +803,7 @@ function UsersSection() {
 		<div class="settings-sections">
 			<section class="settings-section">
 				<h3>Users</h3>
-				<p class="settings-hint">Users sign in with a name and PIN. Admins manage accounts here.</p>
+				<p class="settings-hint">Users sign in with a name and PIN. Admins manage accounts here. Give an AI agent's account an agent handle (for example <code>void</code> or <code>packpack</code>) so it can be addressed and recognised; leave it empty for people.</p>
 				${error && html`<div class="banner banner-error">${error}</div>`}
 				<form class="user-form" onSubmit=${(e: Event) => void createUser(e)}>
 					<input class="input" type="text" placeholder="Name" value=${newName} onInput=${(e: Event) => setNewName((e.target as HTMLInputElement).value)} />
@@ -783,10 +812,11 @@ function UsersSection() {
 						<option value="user">user</option>
 						<option value="admin">admin</option>
 					</select>
+					<input class="input" type="text" placeholder="Agent handle (optional)" value=${newAgent} onInput=${(e: Event) => setNewAgent((e.target as HTMLInputElement).value)} />
 					<button class="btn btn-primary btn-sm" type="submit" disabled=${busy || !newName.trim() || !newPin.trim()}>Add user</button>
 				</form>
 				<table class="settings-table">
-					<thead><tr><th>Name</th><th>Role</th><th>Created</th><th></th></tr></thead>
+					<thead><tr><th>Name</th><th>Role</th><th>Agent</th><th>Created</th><th></th></tr></thead>
 					<tbody>
 						${users.map(
 							(user) => html`
@@ -802,6 +832,16 @@ function UsersSection() {
 											<option value="user">user</option>
 											<option value="admin">admin</option>
 										</select>
+									</td>
+									<td>
+										<input
+											class="input input-sm"
+											type="text"
+											placeholder="none"
+											defaultValue=${user.agent ?? ''}
+											disabled=${busy}
+											onBlur=${(e: Event) => void changeAgent(user.id, user.agent, (e.target as HTMLInputElement).value)}
+										/>
 									</td>
 									<td class="muted">${new Date(user.createdAt).toLocaleDateString()}</td>
 									<td>

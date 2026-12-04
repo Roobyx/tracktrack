@@ -88,3 +88,22 @@ The consumer side is the global `partner` skill (`~/.claude/skills/partner`).
   `docker-compose.yml`, README.
 - Validate narrowest first: `pnpm --filter track-service test`, then
   `pnpm --filter tracktrack typecheck`, then biome on changed paths.
+
+## Revised change list (from the void agent's real-use report, 2026-12-04)
+
+Order of work, each its own commit and version bump:
+1. MCP auth: configured token, login bound per HTTP MCP connection (fixes the
+   "Not authenticated after login" bug), `whoami`, user `agent` handle,
+   project-limited tokens. **Done** (see commit "MCP auth: ...").
+2. Comments (append-only, server-stamped author, MCP + REST + GUI).
+3. Cross-scope `list_tasks` (omitted/"all" scopeId, filters, pagination).
+4. `waitingOn` turn marker on tasks (tags keep working).
+5. Optional webhook on `waitingOn` change; skip if it needs new infrastructure.
+
+Notes from change 1:
+- Root cause of the lost session: HTTP MCP is stateless and only read a
+  header token, so a token returned by `login` was never carried to the next
+  call. Fixed with `Mcp-Session-Id` binding (`handleMcp`, routes.ts).
+- Session tokens from `login` are still stored in plaintext in
+  `sessions.json` (API tokens are hashed). Candidate follow-up: hash them.
+- The `partner` skill can drop its login handling and use `whoami`.
