@@ -155,9 +155,25 @@ export const TaskSchema = z.object({
 	aiAssessment: AiAssessmentMetaSchema.optional(),
 })
 
+/**
+ * Some agent clients compress large tool results and leave a stand-in such as
+ * `<<ccr:52cc6b752030,string,4.9KB>>` instead of the text. An agent that
+ * reads a task through such a client and writes it back would silently replace
+ * the real description with the stand-in. Refuse to store them: the write is
+ * rejected before any data changes, and the message tells the agent what to do.
+ */
+export const CLIENT_PLACEHOLDER_PATTERN = /<<[a-z][a-z0-9_-]{1,15}:[0-9a-f]{8,}[^<>\n]{0,80}>>/i
+
+export const PLACEHOLDER_REJECTION_MESSAGE =
+	"Refused: the text contains a placeholder (like <<ccr:abc123,string,4.9KB>>) left by a client that compressed the real content. Writing it would overwrite the real text. Retrieve the full text through your client's retrieve tool, or ask the user for it, then resend."
+
+export const StoredTextSchema = z
+	.string()
+	.refine((value) => !CLIENT_PLACEHOLDER_PATTERN.test(value), PLACEHOLDER_REJECTION_MESSAGE)
+
 export const CreateTaskSchema = z.object({
-	title: z.string().min(1),
-	description: z.string().optional(),
+	title: StoredTextSchema.pipe(z.string().min(1)),
+	description: StoredTextSchema.optional(),
 	state: z.string().optional(),
 	priority: z.string().optional(),
 	tags: z.array(z.string()).optional(),
@@ -175,8 +191,8 @@ export const CreateTaskSchema = z.object({
 })
 
 export const UpdateTaskSchema = z.object({
-	title: z.string().min(1).optional(),
-	description: z.string().optional(),
+	title: StoredTextSchema.pipe(z.string().min(1)).optional(),
+	description: StoredTextSchema.optional(),
 	state: z.string().optional(),
 	priority: z.string().optional(),
 	tags: z.array(z.string()).optional(),

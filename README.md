@@ -206,6 +206,15 @@ refused with 403. On MCP every scope-addressed tool is checked, listings are
 filtered, `create_project` is refused, and foreign and unknown scopes produce the
 same error so a token cannot probe for other projects.
 
+### Placeholder guard
+
+Some agent clients compress large tool results and leave a stand-in such as
+`<<ccr:52cc6b752030,string,4.9KB>>`. If such a client reads a task and writes it
+back, the real text would be replaced by the stand-in. Task titles and
+descriptions that contain one are therefore refused (REST `400`, MCP tool error)
+before anything is stored; the message tells the agent to retrieve the full text
+or ask the user. This covers create, update and batch update.
+
 ## MCP
 
 - stdio: `pnpm mcp` (set `TRACKTRACK_TOKEN` to skip `login`)

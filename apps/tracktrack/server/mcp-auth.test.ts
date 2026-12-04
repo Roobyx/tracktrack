@@ -256,3 +256,32 @@ describe('project-limited tokens (REST)', () => {
 		expect((await get('/users', adminSecret)).status).toBe(200)
 	})
 })
+
+describe('placeholder guard (MCP)', () => {
+	it('refuses to overwrite a description with a compression placeholder and keeps the original', async () => {
+		const headers = { 'X-TrackTrack-Token': agentSecret }
+		const created = await call(
+			'create_task',
+			{ scopeId: gameScope, title: 'Guarded', description: 'the real request text' },
+			headers,
+		)
+		expect(created.isError).toBe(false)
+		const task = (created.json as { task: { id: string } }).task
+
+		const bad = await call(
+			'update_task',
+			{
+				scopeId: gameScope,
+				taskId: task.id,
+				description: '<<ccr:52cc6b752030,string,4.9KB>>',
+			},
+			headers,
+		)
+		expect(bad.isError).toBe(true)
+		expect(bad.text).toContain('placeholder')
+
+		const listed = await call('list_tasks', { scopeId: gameScope }, headers)
+		const tasks = listed.json.tasks as Array<{ id: string; description: string }>
+		expect(tasks.find((t) => t.id === task.id)?.description).toBe('the real request text')
+	})
+})
