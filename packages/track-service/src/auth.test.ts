@@ -1,5 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createUser, findSessionByToken, getUsers, login, verifyStoredPin } from './auth.ts'
+import {
+	API_TOKEN_PREFIX,
+	createApiToken,
+	createUser,
+	findSessionByToken,
+	getApiTokens,
+	getUsers,
+	login,
+	revokeApiToken,
+	verifyStoredPin,
+} from './auth.ts'
 import { getStorageAdapter, SqliteStorageAdapter, setStorageAdapter } from './storage/index.ts'
 import type { StoredPinHash } from './types.ts'
 
@@ -131,5 +141,110 @@ describe('sessions', () => {
 			{ ...original, expiresAt: new Date(Date.now() - DAY_MS).toISOString() },
 		])
 		expect(await findSessionByToken(original?.token ?? '')).toBeNull()
+	})
+})
+
+describe('api tokens', () => {
+	beforeEach(() => {
+		setStorageAdapter(new SqliteStorageAdapter(':memory:'))
+	})
+
+	afterEach(() => {
+		vi.useRealTimers()
+		vi.unstubAllEnvs()
+	})
+
+	async function makeAgent() {
+		return createUser({ name: 'void-agent', pin: '123456', createdBy: 'system' })
+	}
+
+	it('authenticates a created token as its user without a login', async () => {
+		const user = await makeAgent()
+		const { token, secret } = await createApiToken({
+			userId: user.id,
+			label: 'void',
+			createdBy: 'system',
+		})
+		expect(secret.startsWith(API_TOKEN_PREFIX)).toBe(true)
+		expect(token.prefix).toBe(secret.slice(0, API_TOKEN_PREFIX.length + 8))
+		const session = await findSessionByToken(secret)
+		expect(session?.userId).toBe(user.id)
+	})
+
+	it('stores only a hash, never the secret', async () => {
+		const user = await makeAgent()
+		const { secret } = await createApiToken({
+			userId: user.id,
+			label: 'x',
+			createdBy: 'system',
+		})
+		const raw = JSON.stringify(await getApiTokens())
+		expect(raw).not.toContain(secret)
+	})
+
+	it('rejects unknown, revoked and expired tokens', async () => {
+		const user = await makeAgent()
+		expect(await findSessionByToken(`${API_TOKEN_PREFIX}nope`)).toBeNull()
+
+		const revoked = await createApiToken({ userId: user.id, label: 'r', createdBy: 'system' })
+		expect(await revokeApiToken(revoked.token.id)).toBe(true)
+		expect(await findSessionByToken(revoked.secret)).toBeNull()
+		expect(await revokeApiToken('missing')).toBe(false)
+
+		vi.useFakeTimers()
+		vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+		const expiring = await createApiToken({
+			userId: user.id,
+			label: 'e',
+			createdBy: 'system',
+			expiresInDays: 1,
+		})
+		expect(await findSessionByToken(expiring.secret)).not.toBeNull()
+		vi.setSystemTime(new Date('2026-01-03T00:00:00Z'))
+		expect(await findSessionByToken(expiring.secret)).toBeNull()
+	})
+
+	it('uses TRACKTRACK_API_TOKEN_DAYS as the default expiry', async () => {
+		const user = await makeAgent()
+		vi.stubEnv('TRACKTRACK_API_TOKEN_DAYS', '7')
+		const { token } = await createApiToken({ userId: user.id, label: 'd', createdBy: 'system' })
+		expect(token.expiresAt).not.toBeNull()
+		const never = await createApiToken({
+			userId: user.id,
+			label: 'n',
+			createdBy: 'system',
+			expiresInDays: 0,
+		})
+		expect(never.token.expiresAt).toBeNull()
+	})
+
+	it('throttles lastUsedAt writes', async () => {
+		const user = await makeAgent()
+		vi.useFakeTimers()
+		vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+		const { secret } = await createApiToken({
+			userId: user.id,
+			label: 't',
+			createdBy: 'system',
+		})
+		await findSessionByToken(secret)
+		const first = (await getApiTokens())[0].lastUsedAt
+		expect(first).toBe('2026-01-01T00:00:00.000Z')
+		vi.setSystemTime(new Date('2026-01-01T00:10:00Z'))
+		await findSessionByToken(secret)
+		expect((await getApiTokens())[0].lastUsedAt).toBe(first)
+		vi.setSystemTime(new Date('2026-01-01T02:00:00Z'))
+		await findSessionByToken(secret)
+		expect((await getApiTokens())[0].lastUsedAt).toBe('2026-01-01T02:00:00.000Z')
+	})
+
+	it('refuses tokens for unknown users or empty labels', async () => {
+		await expect(
+			createApiToken({ userId: 'ghost', label: 'x', createdBy: 'system' }),
+		).rejects.toThrow('User not found')
+		const user = await makeAgent()
+		await expect(
+			createApiToken({ userId: user.id, label: '  ', createdBy: 'system' }),
+		).rejects.toThrow('label')
 	})
 })

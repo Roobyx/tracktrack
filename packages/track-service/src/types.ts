@@ -137,6 +137,25 @@ export type Session = {
 	expiresAt: string
 }
 
+/**
+ * Long-lived credential for non-interactive clients (agents). Only the SHA-256
+ * hash of the secret is stored; the plaintext is shown once at creation.
+ */
+export type ApiToken = {
+	id: string
+	userId: string
+	label: string
+	/** First characters of the secret, so an admin can recognise a token. */
+	prefix: string
+	tokenHash: string
+	createdAt: string
+	createdBy: string
+	/** ISO date, or null when the token never expires. */
+	expiresAt: string | null
+	lastUsedAt: string | null
+	revokedAt: string | null
+}
+
 export type CreateUserInput = {
 	name: string
 	pin: string

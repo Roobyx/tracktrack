@@ -1,10 +1,17 @@
-import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto'
 import { readJsonFileWithEtag, retryOnConflict, writeJsonFile } from './storage/files.ts'
 import { withKeyLock } from './storage/lock.ts'
-import type { Session, StoredPinHash, User } from './types.ts'
+import type { ApiToken, Session, StoredPinHash, User } from './types.ts'
 
 const USERS_PATH = 'users.json'
 const SESSIONS_PATH = 'sessions.json'
+const API_TOKENS_PATH = 'api-tokens.json'
+export const API_TOKEN_PREFIX = 'tt_'
+const API_TOKEN_SECRET_BYTES = 32
+const API_TOKEN_DISPLAY_PREFIX_LENGTH = 8
+const DEFAULT_API_TOKEN_DAYS = 0
+const DEFAULT_API_TOKEN_TOUCH_MINUTES = 60
+const NEVER_EXPIRES_ISO = '9999-12-31T23:59:59.999Z'
 const DEFAULT_SESSION_DAYS = 30
 const SCRYPT_KEY_LENGTH = 64
 const SALT_BYTES = 16
@@ -26,6 +33,15 @@ function getSessionDurationMs(): number {
 
 export function getSessionDurationDays(): number {
 	return getSessionDurationMs() / (24 * 60 * 60 * 1000)
+}
+
+function readNonNegativeIntEnv(name: string, fallback: number): number {
+	const raw = process.env[name]
+	if (raw === undefined || raw.trim() === '') return fallback
+	const value = Number.parseInt(raw, 10)
+	if (Number.isFinite(value) && value >= 0) return value
+	console.warn(`[track-service] Invalid ${name} "${raw}"; using default ${fallback}`)
+	return fallback
 }
 
 export type CreateUserAccountInput = {
@@ -178,6 +194,9 @@ export async function createSession(userId: string): Promise<Session> {
 }
 
 export async function findSessionByToken(token: string): Promise<Session | null> {
+	// API tokens share the Bearer header with sessions; resolving them here
+	// means every existing auth check accepts them with no call-site change.
+	if (token.startsWith(API_TOKEN_PREFIX)) return findApiTokenSession(token)
 	const sessions = await getSessions()
 	const now = new Date()
 	const nowIso = now.toISOString()
@@ -255,4 +274,120 @@ export async function login(
 	const session = await createSession(user.id)
 	await cleanupExpiredSessions()
 	return { session, user }
+}
+
+// ── API tokens ───────────────────────────────────────────────────────────────
+
+function hashApiToken(secret: string): string {
+	return createHash('sha256').update(secret).digest('hex')
+}
+
+export async function getApiTokens(): Promise<ApiToken[]> {
+	const tokens = await readJsonFileWithEtag<ApiToken[]>(API_TOKENS_PATH).then((r) => r.data)
+	return tokens ?? []
+}
+
+export type CreateApiTokenInput = {
+	userId: string
+	label: string
+	createdBy: string
+	/** Days until expiry; omit to use TRACKTRACK_API_TOKEN_DAYS (0 = never). */
+	expiresInDays?: number
+}
+
+/** Creates a token for an existing user. `secret` is returned once and never stored. */
+export async function createApiToken(
+	input: CreateApiTokenInput,
+): Promise<{ token: ApiToken; secret: string }> {
+	const user = await findUserById(input.userId)
+	if (!user) throw new Error('User not found')
+	const label = input.label.trim()
+	if (!label) throw new Error('Token label is required')
+	const days =
+		input.expiresInDays ??
+		readNonNegativeIntEnv('TRACKTRACK_API_TOKEN_DAYS', DEFAULT_API_TOKEN_DAYS)
+	const secret = `${API_TOKEN_PREFIX}${randomBytes(API_TOKEN_SECRET_BYTES).toString('base64url')}`
+	const now = new Date()
+	const token: ApiToken = {
+		id: randomUUID(),
+		userId: user.id,
+		label,
+		prefix: secret.slice(0, API_TOKEN_PREFIX.length + API_TOKEN_DISPLAY_PREFIX_LENGTH),
+		tokenHash: hashApiToken(secret),
+		createdAt: now.toISOString(),
+		createdBy: input.createdBy,
+		expiresAt:
+			days > 0 ? new Date(now.getTime() + days * 24 * 60 * 60 * 1000).toISOString() : null,
+		lastUsedAt: null,
+		revokedAt: null,
+	}
+	await withKeyLock(API_TOKENS_PATH, () =>
+		retryOnConflict(async () => {
+			const { data, etag } = await readJsonFileWithEtag<ApiToken[]>(API_TOKENS_PATH)
+			const tokens = data ?? []
+			tokens.push(token)
+			await writeJsonFile(API_TOKENS_PATH, tokens, { ifMatch: etag ?? undefined })
+		}),
+	)
+	return { token, secret }
+}
+
+/** Marks a token revoked (kept for audit). Returns false when the id is unknown. */
+export async function revokeApiToken(id: string): Promise<boolean> {
+	return withKeyLock(API_TOKENS_PATH, () =>
+		retryOnConflict(async () => {
+			const { data, etag } = await readJsonFileWithEtag<ApiToken[]>(API_TOKENS_PATH)
+			const tokens = data ?? []
+			const index = tokens.findIndex((t) => t.id === id)
+			if (index === -1) return false
+			if (tokens[index].revokedAt === null) {
+				tokens[index] = { ...tokens[index], revokedAt: new Date().toISOString() }
+				await writeJsonFile(API_TOKENS_PATH, tokens, { ifMatch: etag ?? undefined })
+			}
+			return true
+		}),
+	)
+}
+
+async function findApiTokenSession(secret: string): Promise<Session | null> {
+	const hash = hashApiToken(secret)
+	const tokens = await getApiTokens()
+	const token = tokens.find((t) => timingSafeStringEqual(t.tokenHash, hash)) ?? null
+	if (!token || token.revokedAt !== null) return null
+	const now = new Date()
+	if (token.expiresAt !== null && token.expiresAt <= now.toISOString()) return null
+	await touchApiToken(token, now)
+	return {
+		token: secret,
+		userId: token.userId,
+		createdAt: token.createdAt,
+		expiresAt: token.expiresAt ?? NEVER_EXPIRES_ISO,
+	}
+}
+
+/** Records last use, throttled so a busy agent does not rewrite the file per call. */
+async function touchApiToken(token: ApiToken, now: Date): Promise<void> {
+	const throttleMs =
+		readNonNegativeIntEnv(
+			'TRACKTRACK_API_TOKEN_TOUCH_MINUTES',
+			DEFAULT_API_TOKEN_TOUCH_MINUTES,
+		) *
+		60 *
+		1000
+	if (
+		token.lastUsedAt !== null &&
+		now.getTime() - new Date(token.lastUsedAt).getTime() < throttleMs
+	) {
+		return
+	}
+	await withKeyLock(API_TOKENS_PATH, () =>
+		retryOnConflict(async () => {
+			const { data, etag } = await readJsonFileWithEtag<ApiToken[]>(API_TOKENS_PATH)
+			const tokens = data ?? []
+			const index = tokens.findIndex((t) => t.id === token.id)
+			if (index === -1) return
+			tokens[index] = { ...tokens[index], lastUsedAt: now.toISOString() }
+			await writeJsonFile(API_TOKENS_PATH, tokens, { ifMatch: etag ?? undefined })
+		}),
+	)
 }

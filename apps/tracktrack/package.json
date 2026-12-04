@@ -1,6 +1,6 @@
 {
 	"name": "tracktrack",
-	"version": "0.18.10",
+	"version": "0.19.0",
 	"private": true,
 	"description": "Headless task tracking service with optional web GUI",
 	"type": "module",
@@ -15,6 +15,7 @@
 		"mcp:http": "node --import tsx/esm server/http-mcp.ts",
 		"start:all": "node --import tsx/esm server/entrypoint.ts",
 		"reset:pin": "tsx server/reset-admin-pin.ts",
+		"create:token": "tsx server/create-api-token.ts",
 		"lint": "biome lint src server vite.config.ts index.html public/style.css",
 		"typecheck": "tsc --noEmit"
 	},

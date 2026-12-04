@@ -174,9 +174,27 @@ the `Authorization` header before forwarding. Use the mirrored header when such
 a proxy sits in front of the service; a missing token yields
 `Missing authorization token`, a wrong one `Invalid or expired session`.
 
+### API tokens (agents)
+
+Agents should not use a name + PIN. Create a long-lived, revocable token for a
+dedicated non-admin user and give it to the agent:
+
+```bash
+pnpm create:token --user void-agent --label "void on workstation" --create-user
+pnpm create:token --list
+pnpm create:token --revoke <id>
+```
+
+The secret (`tt_...`) is printed once; only its SHA-256 hash is stored. It is
+accepted anywhere a session token is: `Authorization: Bearer tt_...` or
+`X-TrackTrack-Token` on REST and MCP-over-HTTP, and `TRACKTRACK_TOKEN=tt_...`
+in the environment of the stdio MCP (`pnpm mcp`), which then needs no `login`
+call. Defaults: `TRACKTRACK_API_TOKEN_DAYS` (0 = never expires) and
+`TRACKTRACK_API_TOKEN_TOUCH_MINUTES`.
+
 ## MCP
 
-- stdio: `pnpm mcp`
+- stdio: `pnpm mcp` (set `TRACKTRACK_TOKEN` to skip `login`)
 - HTTP: `POST http://<host>:4358/` (or `TRACKTRACK_MCP_PORT`), stateless
   JSON-RPC reusing the API's MCP handler. Authenticate with `Authorization:
   Bearer <session token>` or `X-TrackTrack-Token: <session token>`, or use the

@@ -1,6 +1,6 @@
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { login as svcLogin } from '@m2/track-service/src/auth'
+import { findSessionByToken, findUserById, login as svcLogin } from '@m2/track-service/src/auth'
 import { loadTrackTrackEnv } from '../server/env-file.ts'
 import { type AuthState, handleJsonRpc } from '../server/mcp-handler.ts'
 
@@ -18,6 +18,30 @@ let authToken: string | null = null
 let authUserId: string | null = null
 let authUserName: string | null = null
 let authRole: string | null = null
+
+/**
+ * Non-interactive auth: when TRACKTRACK_TOKEN holds an API token (or session
+ * token), authenticate with it so the client never has to call `login`.
+ * Every tool call re-validates the token, so revocation applies immediately.
+ */
+async function authenticateFromEnv(): Promise<void> {
+	if (authToken) return
+	const envToken = process.env.TRACKTRACK_TOKEN?.trim()
+	if (!envToken) return
+	const session = await findSessionByToken(envToken)
+	if (!session) {
+		console.error(
+			'[mcp] TRACKTRACK_TOKEN is invalid, revoked or expired; falling back to login',
+		)
+		return
+	}
+	const user = await findUserById(session.userId)
+	if (!user) return
+	authToken = envToken
+	authUserId = user.id
+	authUserName = user.name
+	authRole = user.role
+}
 
 function getAuthState(): AuthState | null {
 	if (!authToken || !authUserId || !authUserName || !authRole) {
@@ -53,6 +77,7 @@ async function processMessage(message: Record<string, unknown>): Promise<void> {
 		}
 	}
 
+	await authenticateFromEnv()
 	const auth = getAuthState()
 	const response = await handleJsonRpc(message, auth)
 	if (Object.keys(response).length > 0) {
