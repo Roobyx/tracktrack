@@ -383,3 +383,69 @@ describe('comments', () => {
 		expect(limited.status).toBe(403)
 	})
 })
+
+describe('cross-scope list_tasks', () => {
+	const headers = () => ({ 'X-TrackTrack-Token': agentSecret })
+
+	async function seed() {
+		for (const [scope, title, tags] of [
+			[gameScope, 'game-a', ['needs-void']],
+			[gameScope, 'game-b', ['other']],
+			[otherScope, 'other-a', ['needs-void']],
+		] as const) {
+			await call('create_task', { scopeId: scope, title, tags: [...tags] }, headers())
+		}
+	}
+
+	it('searches every scope when none is named, and says which', async () => {
+		await seed()
+		const result = await call('list_tasks', { tags: ['needs-void'] }, headers())
+		expect(result.isError).toBe(false)
+		const tasks = result.json.tasks as Array<{ title: string; scopeId: string }>
+		expect(tasks.map((t) => t.title).sort()).toEqual(['game-a', 'other-a'])
+		expect(new Set(tasks.map((t) => t.scopeId))).toEqual(new Set([gameScope, otherScope]))
+		expect(result.json.scopes as string[]).toEqual(
+			expect.arrayContaining([gameScope, otherScope]),
+		)
+	})
+
+	it('narrows by scopeIds and by projectId', async () => {
+		await seed()
+		const some = await call('list_tasks', { scopeIds: [otherScope] }, headers())
+		expect((some.json.tasks as unknown[]).length).toBe(1)
+		const project = await call('list_tasks', { projectId: 'game' }, headers())
+		expect(
+			(project.json.tasks as Array<{ scopeId: string }>).every(
+				(t) => t.scopeId === gameScope,
+			),
+		).toBe(true)
+		const single = await call('list_tasks', { scopeId: gameScope }, headers())
+		expect((single.json.tasks as unknown[]).length).toBe(2)
+	})
+
+	it('rejects malformed scope lists', async () => {
+		const bad = await call('list_tasks', { scopeIds: ['Not Valid!'] }, headers())
+		expect(bad.isError).toBe(true)
+		const many = await call(
+			'list_tasks',
+			{ scopeIds: Array.from({ length: 51 }, (_, i) => `s${i}`) },
+			headers(),
+		)
+		expect(many.isError).toBe(true)
+	})
+
+	it('confines a project-limited token to its own project', async () => {
+		await seed()
+		const limited = { 'X-TrackTrack-Token': limitedSecret }
+		const all = await call('list_tasks', {}, limited)
+		expect(all.isError).toBe(false)
+		expect(
+			(all.json.tasks as Array<{ scopeId: string }>).every((t) => t.scopeId === gameScope),
+		).toBe(true)
+		const foreign = await call('list_tasks', { scopeIds: [gameScope, otherScope] }, limited)
+		expect(foreign.isError).toBe(true)
+		expect(foreign.text).toContain('limited to project')
+		const foreignProject = await call('list_tasks', { projectId: 'other' }, limited)
+		expect(foreignProject.isError).toBe(true)
+	})
+})

@@ -145,11 +145,21 @@ export function buildTools() {
 		},
 		{
 			name: 'list_tasks',
-			description: 'List tasks in a scope with optional filters',
+			description:
+				'List tasks with optional filters. Name one scope with scopeId, several with scopeIds, every scope of a project with projectId, or omit all three to search every scope you may read (a project-limited token only sees its own project). Each task carries its scopeId; the result also lists the scopes searched.',
 			inputSchema: {
 				type: 'object',
 				properties: {
 					scopeId: { type: 'string', description: 'Scope ID' },
+					scopeIds: {
+						type: 'array',
+						items: { type: 'string' },
+						description: 'Several scope IDs (at most 50)',
+					},
+					projectId: {
+						type: 'string',
+						description: 'Search every scope of this project',
+					},
 					state: { type: 'string', description: 'Filter by state' },
 					priority: { type: 'string', description: 'Filter by priority' },
 					tags: {
@@ -177,7 +187,7 @@ export function buildTools() {
 						description: 'Filter by whether the task has an AI assessment',
 					},
 				},
-				required: ['scopeId'],
+				required: [],
 			},
 		},
 		{
@@ -472,11 +482,51 @@ async function assertWithinProjectLimit(
 	projectId: string,
 ): Promise<void> {
 	if (UNSCOPED_TOOLS_FOR_LIMITED_TOKENS.has(toolName)) return
+	if (toolName === 'list_tasks' && !hasScopeArgument(args)) return // results are filtered to the project
 	const refusal = `This token is limited to project "${projectId}" and cannot use this tool or scope`
+	if (toolName === 'list_tasks') {
+		const requested = parseScopeIdList(args)
+		if (requested === null) throw new Error(refusal)
+		for (const id of requested) {
+			const scope = await findScopeById(id)
+			if (!scope || scope.projectId !== projectId) throw new Error(refusal)
+		}
+		if (typeof args.projectId === 'string' && args.projectId.trim() !== projectId) {
+			throw new Error(refusal)
+		}
+		return
+	}
 	const scopeId = parseScopeId(args)
 	if (!scopeId) throw new Error(refusal)
 	const scope = await findScopeById(scopeId)
 	if (!scope || scope.projectId !== projectId) throw new Error(refusal)
+}
+
+/** True when a list call names scopes (scopeId or scopeIds) instead of searching everywhere. */
+function hasScopeArgument(args: Record<string, unknown>): boolean {
+	return (
+		(typeof args.scopeId === 'string' && args.scopeId.trim() !== '') ||
+		(Array.isArray(args.scopeIds) && args.scopeIds.length > 0) ||
+		(typeof args.projectId === 'string' && args.projectId.trim() !== '')
+	)
+}
+
+/** Maximum number of scopes one list_tasks call may name. */
+const MAX_LIST_SCOPES = 50
+
+/** Valid scope ids named by scopeId/scopeIds; null if any is malformed or there are too many. */
+function parseScopeIdList(args: Record<string, unknown>): string[] | null {
+	const ids: string[] = []
+	if (typeof args.scopeId === 'string' && args.scopeId.trim()) ids.push(args.scopeId.trim())
+	if (Array.isArray(args.scopeIds)) {
+		for (const value of args.scopeIds) {
+			if (typeof value !== 'string') return null
+			ids.push(value.trim())
+		}
+	}
+	if (ids.length > MAX_LIST_SCOPES) return null
+	if (!ids.every((id) => SCOPE_ID_PATTERN.test(id))) return null
+	return [...new Set(ids)]
 }
 
 function parseScopeId(args: Record<string, unknown>): string | null {
@@ -633,9 +683,26 @@ export async function handleToolCall(
 
 		case 'list_tasks': {
 			await ensureAuth(auth)
-			const scopeId = parseScopeId(args)
-			if (!scopeId) {
-				return mcpError('scopeId is required')
+			const named = parseScopeIdList(args)
+			if (named === null) {
+				return mcpError(
+					`scopeId/scopeIds must be valid scope ids (at most ${MAX_LIST_SCOPES})`,
+				)
+			}
+			let scopeIds = named
+			if (scopeIds.length === 0) {
+				const projectFilter =
+					typeof args.projectId === 'string' && args.projectId.trim()
+						? args.projectId.trim()
+						: undefined
+				if (
+					callerProject &&
+					projectFilter !== undefined &&
+					projectFilter !== callerProject
+				) {
+					return mcpSuccess({ tasks: [], scopes: [] })
+				}
+				scopeIds = (await getScopes(callerProject ?? projectFilter)).map((s) => s.id)
 			}
 			const filter: TaskFilter = {}
 			if (typeof args.state === 'string' && args.state) filter.states = [args.state]
@@ -651,8 +718,8 @@ export async function handleToolCall(
 					(s): s is string => typeof s === 'string',
 				)
 			if (typeof args.assessed === 'boolean') filter.assessed = args.assessed
-			const tasks = await listTasks(scopeId, filter)
-			return mcpSuccess({ tasks })
+			const tasks = (await Promise.all(scopeIds.map((id) => listTasks(id, filter)))).flat()
+			return mcpSuccess({ tasks, scopes: scopeIds })
 		}
 
 		case 'create_task': {

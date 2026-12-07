@@ -232,6 +232,16 @@ or ask the user. This covers create, update and batch update.
 - `whoami` returns `{ userId, name, role, agent, projectId }`: the identity and
   project limit of the credential in use.
 
+### Cross-scope task lists
+
+`list_tasks` no longer needs a scope. Name one (`scopeId`), several
+(`scopeIds`, at most 50), a project (`projectId`), or none to search every
+scope you may read. A project-limited token only ever sees its own project; naming
+a scope or project outside it is refused like any other foreign scope. Each task
+carries its `scopeId`, and the result adds `scopes` (the ids searched). One
+call such as `list_tasks { tags: ["needs-void"] }` replaces a poll per scope.
+MCP only; the REST list stays per scope.
+
 ### Conversations (comments)
 
 A task description is replaced wholesale on every update, so two agents writing

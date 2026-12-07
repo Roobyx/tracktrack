@@ -47,3 +47,8 @@ Needed in the config-editor: `tracktrackGetComments` / `tracktrackAddComment` in
 `api.ts` and a Conversation section in the task drawer (see
 `apps/tracktrack/src/components/TaskComments.tsx`: oldest first, poll every 5 s
 while open, author-kind styling, a send box).
+
+## Change 3: cross-scope list_tasks (app 0.20.1)
+
+MCP only; no REST or GUI change is required. `list_tasks` accepts `scopeIds`,
+`projectId` or no scope at all, and returns `{ tasks, scopes }`.
