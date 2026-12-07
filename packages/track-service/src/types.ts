@@ -321,8 +321,10 @@ export type Comment = {
 	/** The authenticated account that wrote it (audit trail, not editable). */
 	authorId: string
 	authorKind: CommentAuthorKind
-	/** Display label: the agent handle, a person's name, or a free label. */
+	/** Display label: the agent's chosen name, its handle, a person's name, or a free label. */
 	author: string
+	/** Agent handle of the account, set by the server for agent comments; lets readers find the profile. */
+	authorHandle?: string
 	body: string
 	createdAt: string
 }

@@ -32,6 +32,7 @@ import {
 	EmptyTagError,
 } from '@m2/track-service/src/errors'
 import { getPresence, listPresence, setPresence } from '@m2/track-service/src/presence'
+import { setProfile } from '@m2/track-service/src/profiles'
 import {
 	findProjectById,
 	getProjects,
@@ -1963,6 +1964,11 @@ async function handlePresence(request: IncomingMessage, response: ServerResponse
 			return
 		}
 		await setPresence(parsed.handle, parsed.state, user.name)
+		await setProfile(
+			parsed.handle,
+			{ displayName: parsed.displayName, avatarUrl: parsed.avatarUrl },
+			user.name,
+		)
 		respondJson(response, 200, { presence: await getPresence(parsed.handle) })
 		return
 	}
