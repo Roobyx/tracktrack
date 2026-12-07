@@ -33,3 +33,17 @@ Needed in the config-editor users UI (wherever the users table/form is):
 
 No GUI is needed for API tokens yet (CLI only: `pnpm create:token`, with
 `--agent` and `--project`). A token-management GUI is planned for both GUIs.
+
+## Change 2: comments (app 0.20.0, track-service 0.12.0)
+
+New REST endpoints, backward compatible (existing task shape is unchanged):
+
+- `GET /scopes/:scopeId/tasks/:taskId/comments?after=<id>&limit=<1-200>` returns
+  `{ comments, nextCursor, total }`; `POST` with `{ body, authorKind?, author? }`
+  returns `{ comment }`. Comment: `{ id, scopeId, taskId, authorId, authorKind
+  ('agent'|'human'|'system'), author, body, createdAt }`.
+
+Needed in the config-editor: `tracktrackGetComments` / `tracktrackAddComment` in
+`api.ts` and a Conversation section in the task drawer (see
+`apps/tracktrack/src/components/TaskComments.tsx`: oldest first, poll every 5 s
+while open, author-kind styling, a send box).

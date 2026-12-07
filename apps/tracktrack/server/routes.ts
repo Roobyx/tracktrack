@@ -25,6 +25,7 @@ import {
 	softDeleteBoard as svcSoftDeleteBoard,
 	updateBoard as svcUpdateBoard,
 } from '@m2/track-service/src/boards'
+import { addComment, listComments } from '@m2/track-service/src/comments'
 import {
 	BoardNotFoundError,
 	DuplicateBoardError,
@@ -74,6 +75,7 @@ import {
 	SCOPE_ID_PATTERN,
 	validateBatchUpdateTasks,
 	validateCreateBoard,
+	validateCreateComment,
 	validateCreateProject,
 	validateCreateScope,
 	validateCreateTag,
@@ -1104,6 +1106,11 @@ async function handleTasks(
 		return
 	}
 
+	if (segments[1] === 'comments' && segments.length === 2) {
+		await handleTaskComments(request, response, scopeId, taskId, session)
+		return
+	}
+
 	if (request.method === 'GET') {
 		const task = await getTasks(scopeId).then(
 			(tasks) => tasks.find((t) => t.id === taskId) ?? null,
@@ -1146,6 +1153,46 @@ async function handleTasks(
 		return
 	}
 
+	respondJson(response, 405, { errors: ['Method not allowed'] })
+}
+
+async function handleTaskComments(
+	request: IncomingMessage,
+	response: ServerResponse,
+	scopeId: string,
+	taskId: string,
+	session: { userId: string },
+): Promise<void> {
+	const task = await findTaskById(scopeId, taskId)
+	if (!task) {
+		respondJson(response, 404, { errors: ['Task not found'] })
+		return
+	}
+	if (request.method === 'GET') {
+		const url = new URL(request.url ?? '/', 'http://localhost')
+		const limitParam = url.searchParams.get('limit')
+		const page = await listComments(scopeId, taskId, {
+			after: url.searchParams.get('after') ?? url.searchParams.get('cursor'),
+			limit: limitParam ? Number.parseInt(limitParam, 10) : undefined,
+		})
+		respondJson(response, 200, page)
+		return
+	}
+	if (request.method === 'POST') {
+		const parsed = validateCreateComment(await readJsonBody(request))
+		const user = await findUserById(session.userId)
+		if (!user) {
+			respondJson(response, 401, { errors: ['Not authenticated'] })
+			return
+		}
+		const comment = await addComment(scopeId, taskId, parsed, {
+			userId: user.id,
+			name: user.name,
+			agent: user.agent ?? null,
+		})
+		respondJson(response, 200, { comment })
+		return
+	}
 	respondJson(response, 405, { errors: ['Method not allowed'] })
 }
 

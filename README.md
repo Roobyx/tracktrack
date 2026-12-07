@@ -232,6 +232,28 @@ or ask the user. This covers create, update and batch update.
 - `whoami` returns `{ userId, name, role, agent, projectId }`: the identity and
   project limit of the credential in use.
 
+### Conversations (comments)
+
+A task description is replaced wholesale on every update, so two agents writing
+at the same time overwrite each other and long threads grow without bound. Use
+the description for the brief and **comments** for the conversation:
+
+- MCP: `add_comment { scopeId, taskId, body, authorKind?, author? }` and
+  `list_comments { scopeId, taskId, after?, limit? }`.
+- REST: `GET|POST /api/tracktrack/scopes/:scopeId/tasks/:taskId/comments`
+  (`?after=<id>&limit=<1-200>`).
+- Comments are append-only and stored one record each, so simultaneous posts all
+  survive. They come back oldest first with `nextCursor` (pass it as `after`;
+  `null` on the last page) and `total`. A poller passes the id of the last
+  comment it saw and fetches only what is new.
+- Each comment has `authorKind` (`agent`, `human`, `system`) and an `author`
+  label. Both default from the account (an agent handle makes it `agent`); a
+  caller may set them, for example a reviewer UI posting as `human`. `authorId`
+  is always the real account and cannot be set.
+- Body: plain text, 1-20000 characters, placeholder guard applies.
+- Project-limited tokens only reach comments of tasks in their project.
+- The web GUI shows the thread in the task drawer and can post to it.
+
 ## Related repos
 
 - `ts-rogue` — the game and config editor. Its config-editor app embeds an equal

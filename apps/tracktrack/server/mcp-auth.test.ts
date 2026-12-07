@@ -285,3 +285,101 @@ describe('placeholder guard (MCP)', () => {
 		expect(tasks.find((t) => t.id === task.id)?.description).toBe('the real request text')
 	})
 })
+
+describe('comments', () => {
+	async function makeTask(secret: string, scope = gameScope) {
+		const created = await call(
+			'create_task',
+			{ scopeId: scope, title: 'Thread', description: 'brief' },
+			{ 'X-TrackTrack-Token': secret },
+		)
+		return (created.json as { task: { id: string } }).task.id
+	}
+
+	it('appends comments through MCP and reads them in pages', async () => {
+		const headers = { 'X-TrackTrack-Token': agentSecret }
+		const taskId = await makeTask(agentSecret)
+		for (const body of ['one', 'two', 'three']) {
+			const added = await call('add_comment', { scopeId: gameScope, taskId, body }, headers)
+			expect(added.isError).toBe(false)
+			expect(added.json.comment).toMatchObject({ authorKind: 'agent', author: 'void', body })
+		}
+		const first = await call('list_comments', { scopeId: gameScope, taskId, limit: 2 }, headers)
+		expect((first.json.comments as Array<{ body: string }>).map((c) => c.body)).toEqual([
+			'one',
+			'two',
+		])
+		expect(first.json.total).toBe(3)
+		const second = await call(
+			'list_comments',
+			{ scopeId: gameScope, taskId, after: first.json.nextCursor },
+			headers,
+		)
+		expect((second.json.comments as Array<{ body: string }>).map((c) => c.body)).toEqual([
+			'three',
+		])
+		expect(second.json.nextCursor).toBeNull()
+	})
+
+	it('does not touch the description and refuses placeholders', async () => {
+		const headers = { 'X-TrackTrack-Token': agentSecret }
+		const taskId = await makeTask(agentSecret)
+		const bad = await call(
+			'add_comment',
+			{ scopeId: gameScope, taskId, body: '<<ccr:52cc6b752030,string,4.9KB>>' },
+			headers,
+		)
+		expect(bad.isError).toBe(true)
+		expect(bad.text).toContain('placeholder')
+		await call('add_comment', { scopeId: gameScope, taskId, body: 'ok' }, headers)
+		const tasks = (await call('list_tasks', { scopeId: gameScope }, headers)).json
+			.tasks as Array<{ id: string; description: string }>
+		expect(tasks.find((t) => t.id === taskId)?.description).toBe('brief')
+	})
+
+	it('answers unknown tasks and keeps project limits', async () => {
+		const limited = { 'X-TrackTrack-Token': limitedSecret }
+		const missing = await call(
+			'add_comment',
+			{ scopeId: gameScope, taskId: 'nope', body: 'x' },
+			limited,
+		)
+		expect(missing.isError).toBe(true)
+		const foreignTask = await makeTask(agentSecret, otherScope)
+		const foreign = await call(
+			'add_comment',
+			{ scopeId: otherScope, taskId: foreignTask, body: 'x' },
+			limited,
+		)
+		expect(foreign.isError).toBe(true)
+		expect(foreign.text).toContain('limited to project')
+	})
+
+	it('works over REST with the same paging and a human label', async () => {
+		const taskId = await makeTask(agentSecret)
+		const base = `${apiBase}/api/tracktrack/scopes/${gameScope}/tasks/${taskId}/comments`
+		const headers = { 'X-TrackTrack-Token': agentSecret, 'Content-Type': 'application/json' }
+		const post = await fetch(base, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ body: 'steer', authorKind: 'human', author: 'reviewer' }),
+		})
+		expect(post.status).toBe(200)
+		const page = (await (await fetch(`${base}?limit=10`, { headers })).json()) as {
+			comments: Array<{ author: string; authorKind: string }>
+		}
+		expect(page.comments[0]).toMatchObject({ author: 'reviewer', authorKind: 'human' })
+		expect(
+			(
+				await fetch(`${apiBase}/api/tracktrack/scopes/${gameScope}/tasks/nope/comments`, {
+					headers,
+				})
+			).status,
+		).toBe(404)
+		const limited = await fetch(
+			`${apiBase}/api/tracktrack/scopes/${otherScope}/tasks/x/comments`,
+			{ headers: { 'X-TrackTrack-Token': limitedSecret } },
+		)
+		expect(limited.status).toBe(403)
+	})
+})

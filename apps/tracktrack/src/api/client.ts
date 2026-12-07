@@ -1,5 +1,7 @@
 import type {
 	AiProvider,
+	Comment,
+	CommentPage,
 	CreateTaskInput,
 	Scope,
 	Task,
@@ -315,6 +317,15 @@ export const api = {
 			method: 'PUT',
 			body: JSON.stringify(data),
 		}).then((r) => r.task),
+	getComments: (scopeId: string, taskId: string, after?: string | null) =>
+		request<CommentPage>(
+			`/scopes/${scopeId}/tasks/${taskId}/comments?limit=100${after ? `&after=${encodeURIComponent(after)}` : ''}`,
+		),
+	addComment: (scopeId: string, taskId: string, body: string) =>
+		request<{ comment: Comment }>(`/scopes/${scopeId}/tasks/${taskId}/comments`, {
+			method: 'POST',
+			body: JSON.stringify({ body }),
+		}).then((r) => r.comment),
 	deleteTask: (scopeId: string, id: string) =>
 		request(`/scopes/${scopeId}/tasks/${id}`, { method: 'DELETE' }),
 	batchUpdateTasks: (scopeId: string, taskIds: string[], set: UpdateTaskInput) =>

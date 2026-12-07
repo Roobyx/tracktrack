@@ -1,11 +1,13 @@
 import { findSessionByToken, findUserById } from '@m2/track-service/src/auth'
 import { createBoard, getBoards, softDeleteBoard, updateBoard } from '@m2/track-service/src/boards'
+import { addComment, listComments } from '@m2/track-service/src/comments'
 import { BoardNotFoundError, DuplicateBoardError } from '@m2/track-service/src/errors'
 import { createProjectWithDefaultScope, getProjects } from '@m2/track-service/src/projects'
 import { addScopeTag, findScopeById, getScopes } from '@m2/track-service/src/scopes'
 import {
 	batchUpdateTasks,
 	createTaskWithNumber,
+	findTaskById,
 	listTasks,
 	searchTasks,
 	softDeleteTask,
@@ -22,6 +24,7 @@ import type {
 import {
 	SCOPE_ID_PATTERN,
 	validateBatchUpdateTasks,
+	validateCreateComment,
 	validateCreateTask,
 	validateUpdateTask,
 } from '@m2/track-service/src/validation'
@@ -226,6 +229,52 @@ export function buildTools() {
 						type: 'object',
 						description:
 							'Planning fields to merge: implementationStatus (must|maybe|rejected|null), bigArchChange (boolean), bigCodeChange (boolean), effectOnGame (string), ideaRating (1-5|null), difficultyRating (1-5|null), implementationNotes (markdown string)',
+					},
+				},
+				required: ['scopeId', 'taskId'],
+			},
+		},
+		{
+			name: 'add_comment',
+			description:
+				'Append a message to a task conversation. Comments are append-only and written independently, so two agents posting at the same time never overwrite each other (update_task replaces the whole description). Use the description for the brief and comments for every turn after it. Plain text, up to 20000 characters; text containing a client compression placeholder is refused.',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					scopeId: { type: 'string', description: 'Scope ID' },
+					taskId: { type: 'string', description: 'Task ID' },
+					body: { type: 'string', description: 'Message text' },
+					authorKind: {
+						type: 'string',
+						enum: ['agent', 'human', 'system'],
+						description:
+							'Optional. Defaults to agent when the account has an agent handle, otherwise human',
+					},
+					author: {
+						type: 'string',
+						description:
+							'Optional display label (max 64 chars). Defaults to the agent handle or account name',
+					},
+				},
+				required: ['scopeId', 'taskId', 'body'],
+			},
+		},
+		{
+			name: 'list_comments',
+			description:
+				'Read a task conversation oldest first, in pages. Pass the returned nextCursor as after to get the next page; pass the id of the last comment you already read as after to fetch only what is new. total is the full count.',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					scopeId: { type: 'string', description: 'Scope ID' },
+					taskId: { type: 'string', description: 'Task ID' },
+					after: {
+						type: 'string',
+						description: 'Comment id (or nextCursor) to continue after',
+					},
+					limit: {
+						type: 'number',
+						description: 'Page size, 1-200 (default 50)',
 					},
 				},
 				required: ['scopeId', 'taskId'],
@@ -663,6 +712,40 @@ export async function handleToolCall(
 				}
 				throw error
 			}
+		}
+
+		case 'add_comment': {
+			const { userId } = await ensureAuth(auth)
+			const scopeId = parseScopeId(args)
+			const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
+			if (!scopeId || !taskId) return mcpError('scopeId and taskId are required')
+			if (!(await findTaskById(scopeId, taskId))) return mcpError('Task not found')
+			const input = validateCreateComment({
+				body: args.body,
+				authorKind: args.authorKind,
+				author: args.author,
+			})
+			const user = await findUserById(userId)
+			if (!user) return mcpError('User not found')
+			const comment = await addComment(scopeId, taskId, input, {
+				userId: user.id,
+				name: user.name,
+				agent: user.agent ?? null,
+			})
+			return mcpSuccess({ comment })
+		}
+
+		case 'list_comments': {
+			await ensureAuth(auth)
+			const scopeId = parseScopeId(args)
+			const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
+			if (!scopeId || !taskId) return mcpError('scopeId and taskId are required')
+			if (!(await findTaskById(scopeId, taskId))) return mcpError('Task not found')
+			const page = await listComments(scopeId, taskId, {
+				after: typeof args.after === 'string' && args.after ? args.after : null,
+				limit: typeof args.limit === 'number' ? args.limit : undefined,
+			})
+			return mcpSuccess(page)
 		}
 
 		case 'delete_task': {

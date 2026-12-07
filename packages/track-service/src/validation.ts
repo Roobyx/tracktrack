@@ -210,6 +210,14 @@ export const UpdateTaskSchema = z.object({
 	aiAssessment: AiAssessmentMetaSchema.optional(),
 })
 
+export const MAX_COMMENT_BODY_LENGTH = 20000
+
+export const CreateCommentSchema = z.object({
+	body: StoredTextSchema.pipe(z.string().trim().min(1).max(MAX_COMMENT_BODY_LENGTH)),
+	authorKind: z.enum(['agent', 'human', 'system']).optional(),
+	author: z.string().trim().min(1).max(64).optional(),
+})
+
 export const BatchUpdateTasksSchema = z.object({
 	taskIds: z.array(z.string().min(1)).min(1),
 	set: UpdateTaskSchema,
@@ -315,6 +323,9 @@ export function validateCreateTask(data: unknown) {
 }
 export function validateUpdateTask(data: unknown) {
 	return UpdateTaskSchema.parse(data)
+}
+export function validateCreateComment(data: unknown) {
+	return CreateCommentSchema.parse(data)
 }
 export function validateBatchUpdateTasks(data: unknown) {
 	return BatchUpdateTasksSchema.parse(data)

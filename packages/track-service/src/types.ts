@@ -292,3 +292,34 @@ export const DEFAULT_SCOPES: Omit<Scope, 'createdBy' | 'createdAt'>[] = [
 		defaultTags: ['bug', 'enhancement', 'infra'],
 	},
 ]
+
+export type CommentAuthorKind = 'agent' | 'human' | 'system'
+
+/** One message in a task conversation. Append-only: comments are never edited. */
+export type Comment = {
+	/** Sortable id: creation time then a random suffix. Doubles as the paging cursor. */
+	id: string
+	scopeId: string
+	taskId: string
+	/** The authenticated account that wrote it (audit trail, not editable). */
+	authorId: string
+	authorKind: CommentAuthorKind
+	/** Display label: the agent handle, a person's name, or a free label. */
+	author: string
+	body: string
+	createdAt: string
+}
+
+export type CreateCommentInput = {
+	body: string
+	authorKind?: CommentAuthorKind
+	author?: string
+}
+
+export type CommentPage = {
+	comments: Comment[]
+	/** Pass as `after` to get the next page; null when this was the last page. */
+	nextCursor: string | null
+	/** Total comments on the task. */
+	total: number
+}
