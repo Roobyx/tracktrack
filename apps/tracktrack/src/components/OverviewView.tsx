@@ -12,6 +12,7 @@ import {
 	hexToRgba,
 	veToneClass,
 } from '../utils'
+import { AgentAvatar } from './AgentAvatar'
 
 /** How often an open Overview refreshes agent presence. */
 const PRESENCE_REFRESH_MS = 30000
@@ -260,7 +261,10 @@ export function OverviewView({
 							: presence.map(
 									(agent) => html`
 								<div class="bar-row" key=${agent.handle}>
-									<span class="bar-label" title=${agent.handle}>${agent.handle}</span>
+									<span class="bar-label" title=${agent.handle}>
+										<${AgentAvatar} name=${agent.displayName ?? agent.handle} url=${agent.avatarUrl} size=${18} />
+										${agent.displayName ?? agent.handle}
+									</span>
 									<div class="bar-track">
 										<div
 											class="bar-fill"

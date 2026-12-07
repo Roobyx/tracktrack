@@ -3348,7 +3348,7 @@ kbd {
 .comments .comment-head {
 	display: flex;
 	gap: 8px;
-	align-items: baseline;
+	align-items: center;
 	font-size: 0.85em;
 }
 
@@ -3369,4 +3369,21 @@ kbd {
 	flex-direction: column;
 	gap: 6px;
 	margin-top: 8px;
+}
+
+.agent-avatar {
+	flex: none;
+	border-radius: 50%;
+	object-fit: cover;
+	vertical-align: middle;
+	margin-right: 6px;
+}
+
+.agent-avatar-fallback {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	background: var(--accent);
+	color: #fff;
+	font-weight: 600;
 }

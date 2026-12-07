@@ -646,6 +646,47 @@ describe('presence, peer_status and wake_peer', () => {
 		expect(anonymous.status).toBe(401)
 	})
 
+	it('carries a name and avatar through presence, peer_status and comments', async () => {
+		const avatarUrl = 'http://100.100.245.252:8787/images/ragnaros.png'
+		const posted = await fetch(`${apiBase}/api/tracktrack/presence`, {
+			method: 'POST',
+			headers: rest(agentSecret),
+			body: JSON.stringify({
+				handle: 'void',
+				state: 'idle',
+				displayName: 'Ragnaros',
+				avatarUrl,
+			}),
+		})
+		expect(posted.status).toBe(200)
+		// A later heartbeat without the fields keeps the profile.
+		expect((await report(agentSecret, 'void', 'running')).status).toBe(200)
+		const status = await call('peer_status', { handle: 'void' }, headers())
+		expect(status.json.presence).toMatchObject({
+			state: 'running',
+			displayName: 'Ragnaros',
+			avatarUrl,
+		})
+		const bad = await fetch(`${apiBase}/api/tracktrack/presence`, {
+			method: 'POST',
+			headers: rest(agentSecret),
+			body: JSON.stringify({
+				handle: 'void',
+				state: 'idle',
+				avatarUrl: 'javascript:alert(1)',
+			}),
+		})
+		expect(bad.status).toBe(400)
+		const task = await makeTask()
+		const taskId = (task.json.task as { id: string }).id
+		const commented = await call(
+			'add_comment',
+			{ scopeId: gameScope, taskId, body: 'hello' },
+			headers(),
+		)
+		expect(commented.json.comment).toMatchObject({ author: 'Ragnaros', authorHandle: 'void' })
+	})
+
 	it('lets a project-limited token report for its own agent', async () => {
 		expect((await report(limitedSecret, 'void', 'disabled')).status).toBe(200)
 		const read = await fetch(`${apiBase}/api/tracktrack/presence?handle=void`, {

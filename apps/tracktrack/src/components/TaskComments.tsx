@@ -1,12 +1,16 @@
+import type { PresenceView } from '@m2/track-service/src/presence'
 import type { Comment, Task } from '@m2/track-service/src/types'
 import { html } from 'htm/preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api } from '../api/client'
 import { reportError } from '../state'
 import { formatRelativeTime } from '../utils'
+import { AgentAvatar } from './AgentAvatar'
 
 /** How often an open thread checks for new comments. */
 const POLL_MS = 5000
+/** How often the agent names and pictures are refreshed. */
+const PROFILE_POLL_MS = 60000
 
 export function TaskComments({ task }: { task: Partial<Task> }) {
 	const scopeId = task.scopeId as string
@@ -15,6 +19,7 @@ export function TaskComments({ task }: { task: Partial<Task> }) {
 	const [comments, setComments] = useState<Comment[]>([])
 	const [draft, setDraft] = useState('')
 	const [busy, setBusy] = useState(false)
+	const [profiles, setProfiles] = useState<Record<string, PresenceView>>({})
 	const lastId = useRef<string | null>(null)
 
 	async function load(reset: boolean) {
@@ -30,6 +35,24 @@ export function TaskComments({ task }: { task: Partial<Task> }) {
 		lastId.current = fetched.length > 0 ? fetched[fetched.length - 1].id : lastId.current
 		setComments((current) => (reset ? fetched : [...current, ...fetched]))
 	}
+
+	useEffect(() => {
+		let stopped = false
+		const refresh = () =>
+			api
+				.getPresence()
+				.then((rows) => {
+					if (!stopped)
+						setProfiles(Object.fromEntries(rows.map((row) => [row.handle, row])))
+				})
+				.catch(() => {})
+		refresh()
+		const timer = setInterval(refresh, PROFILE_POLL_MS)
+		return () => {
+			stopped = true
+			clearInterval(timer)
+		}
+	}, [])
 
 	useEffect(() => {
 		lastId.current = null
@@ -88,6 +111,7 @@ export function TaskComments({ task }: { task: Partial<Task> }) {
 							(c) => html`
 							<div class=${`comment comment-${c.authorKind}`} key=${c.id}>
 								<div class="comment-head">
+									${c.authorHandle && html`<${AgentAvatar} name=${c.author} url=${profiles[c.authorHandle]?.avatarUrl} />`}
 									<strong>${c.author}</strong>
 									<span class="comment-kind">${c.authorKind}</span>
 									<span class="muted">${formatRelativeTime(c.createdAt)}</span>

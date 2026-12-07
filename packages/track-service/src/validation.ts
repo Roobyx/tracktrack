@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { isAllowedAvatarUrl } from './profiles.ts'
 
 export const SCOPE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/
 
@@ -182,6 +183,16 @@ export const WaitingOnSchema = AgentHandleSchema
 export const SetPresenceSchema = z.object({
 	handle: AgentHandleSchema,
 	state: z.enum(['idle', 'waking', 'running', 'disabled']),
+	displayName: StoredTextSchema.pipe(z.string().min(1).max(64)).optional(),
+	avatarUrl: z
+		.string()
+		.trim()
+		.max(500)
+		.refine(
+			(value) => isAllowedAvatarUrl(value),
+			'avatarUrl must be an http(s) URL from an allowed origin',
+		)
+		.optional(),
 })
 
 export const SetPausedSchema = z.object({

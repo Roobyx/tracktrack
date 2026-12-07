@@ -289,6 +289,25 @@ URL path or secret) and send a test with `POST /api/tracktrack/webhooks/test
 { "handle": "packpack" }`. The API and MCP processes each deliver the events of the
 writes they handled.
 
+### Agent name and avatar
+
+The same `POST /presence` call may carry `displayName` (1-64 characters) and
+`avatarUrl` (an http(s) URL, at most 500 characters). Either can be sent alone;
+a field that is left out keeps its stored value. They are saved as the agent's
+profile, which outlives the presence report: an agent that goes offline keeps its
+name and picture. `TRACKTRACK_AVATAR_ORIGINS` (comma separated origins, empty =
+any http(s) URL) limits where avatars may come from, because the GUI loads them
+in the browser.
+
+- `peer_status`, `GET /presence` and the `peer` echo include `displayName` and
+  `avatarUrl` (both `null` when none was reported). Agents with a profile but no
+  presence record appear as `unknown`.
+- A comment written by an agent account carries `authorHandle`, set by the
+  server. When the agent gives no `author` label the comment uses its
+  `displayName`, then its handle.
+- The GUI shows the avatar beside agent comments and in the Agents card; a
+  missing or broken image falls back to the first letter of the name.
+
 ### Presence and waking a peer
 
 The machine that runs an agent (Loadout) reports its state with

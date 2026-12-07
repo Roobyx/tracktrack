@@ -19,6 +19,8 @@ describe('presence', () => {
 			state: 'unknown',
 			updatedAt: null,
 			ageSeconds: null,
+			displayName: null,
+			avatarUrl: null,
 		})
 	})
 
