@@ -13,6 +13,7 @@ import {
 	implementationStatusClass,
 	veToneClass,
 } from '../utils'
+import { TaskComments } from './TaskComments'
 import { TaskEditor } from './TaskEditor'
 import { TranslateButton } from './TranslateButton'
 import { TranslatedText, translatedTags } from './TranslatedText'
@@ -202,6 +203,8 @@ function TaskReadView({ task }: { task: Task }) {
 						: html`<p class="muted">No description</p>`
 				}
 			</div>
+
+			${task.id && task.scopeId && html`<${TaskComments} task=${task} />`}
 
 			${
 				hasPlanning &&

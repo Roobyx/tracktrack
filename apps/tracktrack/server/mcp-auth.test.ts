@@ -1,6 +1,7 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { createApiToken, createUser, revokeApiToken } from '@m2/track-service/src/auth'
+import { onTrackEvent, type TrackEvent } from '@m2/track-service/src/events'
 import { createProjectWithDefaultScope, defaultScopeIdFor } from '@m2/track-service/src/projects'
 import { SqliteStorageAdapter, setStorageAdapter } from '@m2/track-service/src/storage/index.ts'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -254,5 +255,468 @@ describe('project-limited tokens (REST)', () => {
 	it('leaves unlimited tokens unaffected', async () => {
 		expect((await get(`/scopes/${otherScope}/tasks`, agentSecret)).status).toBe(200)
 		expect((await get('/users', adminSecret)).status).toBe(200)
+	})
+})
+
+describe('placeholder guard (MCP)', () => {
+	it('refuses to overwrite a description with a compression placeholder and keeps the original', async () => {
+		const headers = { 'X-TrackTrack-Token': agentSecret }
+		const created = await call(
+			'create_task',
+			{ scopeId: gameScope, title: 'Guarded', description: 'the real request text' },
+			headers,
+		)
+		expect(created.isError).toBe(false)
+		const task = (created.json as { task: { id: string } }).task
+
+		const bad = await call(
+			'update_task',
+			{
+				scopeId: gameScope,
+				taskId: task.id,
+				description: '<<ccr:52cc6b752030,string,4.9KB>>',
+			},
+			headers,
+		)
+		expect(bad.isError).toBe(true)
+		expect(bad.text).toContain('placeholder')
+
+		const listed = await call('list_tasks', { scopeId: gameScope }, headers)
+		const tasks = listed.json.tasks as Array<{ id: string; description: string }>
+		expect(tasks.find((t) => t.id === task.id)?.description).toBe('the real request text')
+	})
+})
+
+describe('comments', () => {
+	async function makeTask(secret: string, scope = gameScope) {
+		const created = await call(
+			'create_task',
+			{ scopeId: scope, title: 'Thread', description: 'brief' },
+			{ 'X-TrackTrack-Token': secret },
+		)
+		return (created.json as { task: { id: string } }).task.id
+	}
+
+	it('appends comments through MCP and reads them in pages', async () => {
+		const headers = { 'X-TrackTrack-Token': agentSecret }
+		const taskId = await makeTask(agentSecret)
+		for (const body of ['one', 'two', 'three']) {
+			const added = await call('add_comment', { scopeId: gameScope, taskId, body }, headers)
+			expect(added.isError).toBe(false)
+			expect(added.json.comment).toMatchObject({ authorKind: 'agent', author: 'void', body })
+		}
+		const first = await call('list_comments', { scopeId: gameScope, taskId, limit: 2 }, headers)
+		expect((first.json.comments as Array<{ body: string }>).map((c) => c.body)).toEqual([
+			'one',
+			'two',
+		])
+		expect(first.json.total).toBe(3)
+		const second = await call(
+			'list_comments',
+			{ scopeId: gameScope, taskId, after: first.json.nextCursor },
+			headers,
+		)
+		expect((second.json.comments as Array<{ body: string }>).map((c) => c.body)).toEqual([
+			'three',
+		])
+		expect(second.json.nextCursor).toBeNull()
+	})
+
+	it('does not touch the description and refuses placeholders', async () => {
+		const headers = { 'X-TrackTrack-Token': agentSecret }
+		const taskId = await makeTask(agentSecret)
+		const bad = await call(
+			'add_comment',
+			{ scopeId: gameScope, taskId, body: '<<ccr:52cc6b752030,string,4.9KB>>' },
+			headers,
+		)
+		expect(bad.isError).toBe(true)
+		expect(bad.text).toContain('placeholder')
+		await call('add_comment', { scopeId: gameScope, taskId, body: 'ok' }, headers)
+		const tasks = (await call('list_tasks', { scopeId: gameScope }, headers)).json
+			.tasks as Array<{ id: string; description: string }>
+		expect(tasks.find((t) => t.id === taskId)?.description).toBe('brief')
+	})
+
+	it('answers unknown tasks and keeps project limits', async () => {
+		const limited = { 'X-TrackTrack-Token': limitedSecret }
+		const missing = await call(
+			'add_comment',
+			{ scopeId: gameScope, taskId: 'nope', body: 'x' },
+			limited,
+		)
+		expect(missing.isError).toBe(true)
+		const foreignTask = await makeTask(agentSecret, otherScope)
+		const foreign = await call(
+			'add_comment',
+			{ scopeId: otherScope, taskId: foreignTask, body: 'x' },
+			limited,
+		)
+		expect(foreign.isError).toBe(true)
+		expect(foreign.text).toContain('limited to project')
+	})
+
+	it('works over REST with the same paging and a human label', async () => {
+		const taskId = await makeTask(agentSecret)
+		const base = `${apiBase}/api/tracktrack/scopes/${gameScope}/tasks/${taskId}/comments`
+		const headers = { 'X-TrackTrack-Token': agentSecret, 'Content-Type': 'application/json' }
+		const post = await fetch(base, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ body: 'steer', authorKind: 'human', author: 'reviewer' }),
+		})
+		expect(post.status).toBe(200)
+		const page = (await (await fetch(`${base}?limit=10`, { headers })).json()) as {
+			comments: Array<{ author: string; authorKind: string }>
+		}
+		expect(page.comments[0]).toMatchObject({ author: 'reviewer', authorKind: 'human' })
+		expect(
+			(
+				await fetch(`${apiBase}/api/tracktrack/scopes/${gameScope}/tasks/nope/comments`, {
+					headers,
+				})
+			).status,
+		).toBe(404)
+		const limited = await fetch(
+			`${apiBase}/api/tracktrack/scopes/${otherScope}/tasks/x/comments`,
+			{ headers: { 'X-TrackTrack-Token': limitedSecret } },
+		)
+		expect(limited.status).toBe(403)
+	})
+})
+
+describe('cross-scope list_tasks', () => {
+	const headers = () => ({ 'X-TrackTrack-Token': agentSecret })
+
+	async function seed() {
+		for (const [scope, title, tags] of [
+			[gameScope, 'game-a', ['needs-void']],
+			[gameScope, 'game-b', ['other']],
+			[otherScope, 'other-a', ['needs-void']],
+		] as const) {
+			await call('create_task', { scopeId: scope, title, tags: [...tags] }, headers())
+		}
+	}
+
+	it('searches every scope when none is named, and says which', async () => {
+		await seed()
+		const result = await call('list_tasks', { tags: ['needs-void'] }, headers())
+		expect(result.isError).toBe(false)
+		const tasks = result.json.tasks as Array<{ title: string; scopeId: string }>
+		expect(tasks.map((t) => t.title).sort()).toEqual(['game-a', 'other-a'])
+		expect(new Set(tasks.map((t) => t.scopeId))).toEqual(new Set([gameScope, otherScope]))
+		expect(result.json.scopes as string[]).toEqual(
+			expect.arrayContaining([gameScope, otherScope]),
+		)
+	})
+
+	it('narrows by scopeIds and by projectId', async () => {
+		await seed()
+		const some = await call('list_tasks', { scopeIds: [otherScope] }, headers())
+		expect((some.json.tasks as unknown[]).length).toBe(1)
+		const project = await call('list_tasks', { projectId: 'game' }, headers())
+		expect(
+			(project.json.tasks as Array<{ scopeId: string }>).every(
+				(t) => t.scopeId === gameScope,
+			),
+		).toBe(true)
+		const single = await call('list_tasks', { scopeId: gameScope }, headers())
+		expect((single.json.tasks as unknown[]).length).toBe(2)
+	})
+
+	it('rejects malformed scope lists', async () => {
+		const bad = await call('list_tasks', { scopeIds: ['Not Valid!'] }, headers())
+		expect(bad.isError).toBe(true)
+		const many = await call(
+			'list_tasks',
+			{ scopeIds: Array.from({ length: 51 }, (_, i) => `s${i}`) },
+			headers(),
+		)
+		expect(many.isError).toBe(true)
+	})
+
+	it('confines a project-limited token to its own project', async () => {
+		await seed()
+		const limited = { 'X-TrackTrack-Token': limitedSecret }
+		const all = await call('list_tasks', {}, limited)
+		expect(all.isError).toBe(false)
+		expect(
+			(all.json.tasks as Array<{ scopeId: string }>).every((t) => t.scopeId === gameScope),
+		).toBe(true)
+		const foreign = await call('list_tasks', { scopeIds: [gameScope, otherScope] }, limited)
+		expect(foreign.isError).toBe(true)
+		expect(foreign.text).toContain('limited to project')
+		const foreignProject = await call('list_tasks', { projectId: 'other' }, limited)
+		expect(foreignProject.isError).toBe(true)
+	})
+})
+
+describe('waitingOn, live and paused', () => {
+	const headers = () => ({ 'X-TrackTrack-Token': agentSecret })
+
+	async function makeTask(extra: Record<string, unknown> = {}) {
+		const created = await call(
+			'create_task',
+			{ scopeId: gameScope, title: 'Turn', ...extra },
+			headers(),
+		)
+		return (created.json as { task: { id: string } }).task.id
+	}
+
+	it('stores whose turn it is and filters by it', async () => {
+		const first = await makeTask({ waitingOn: 'packpack', live: true })
+		await makeTask({ waitingOn: 'void' })
+		await makeTask()
+		const mine = await call('list_tasks', { waitingOn: 'packpack' }, headers())
+		const tasks = mine.json.tasks as Array<{ id: string; waitingOn: string; live: boolean }>
+		expect(tasks.map((t) => t.id)).toEqual([first])
+		expect(tasks[0]).toMatchObject({ waitingOn: 'packpack', live: true })
+
+		const handedOver = await call(
+			'update_task',
+			{ scopeId: gameScope, taskId: first, waitingOn: 'void', live: false },
+			headers(),
+		)
+		expect(handedOver.isError).toBe(false)
+		const cleared = await call(
+			'update_task',
+			{ scopeId: gameScope, taskId: first, waitingOn: null },
+			headers(),
+		)
+		expect((cleared.json.task as { waitingOn: string | null }).waitingOn).toBeNull()
+		const none = await call('list_tasks', { waitingOn: 'packpack' }, headers())
+		expect(none.json.tasks).toEqual([])
+	})
+
+	it('rejects a waitingOn that is not a handle', async () => {
+		const bad = await call(
+			'create_task',
+			{ scopeId: gameScope, title: 'x', waitingOn: 'Not A Handle!' },
+			headers(),
+		)
+		expect(bad.isError).toBe(true)
+	})
+
+	it('pauses and resumes with who and when, and filters by paused', async () => {
+		const taskId = await makeTask()
+		const paused = await call(
+			'set_paused',
+			{ scopeId: gameScope, taskId, paused: true },
+			headers(),
+		)
+		expect(paused.json.task).toMatchObject({ paused: true, pausedBy: 'void' })
+		expect((paused.json.task as { pausedAt: string }).pausedAt).toBeTruthy()
+		const onHold = await call('list_tasks', { paused: true }, headers())
+		expect((onHold.json.tasks as Array<{ id: string }>).map((t) => t.id)).toEqual([taskId])
+		const labelled = await call(
+			'set_paused',
+			{ scopeId: gameScope, taskId, paused: true, by: 'reviewer' },
+			headers(),
+		)
+		expect(labelled.json.task).toMatchObject({ pausedBy: 'reviewer' })
+		const resumed = await call(
+			'set_paused',
+			{ scopeId: gameScope, taskId, paused: false },
+			headers(),
+		)
+		expect(resumed.json.task).toMatchObject({ paused: false, pausedBy: null, pausedAt: null })
+		expect((await call('list_tasks', { paused: true }, headers())).json.tasks).toEqual([])
+	})
+
+	it('cannot be forged through a plain update and respects project limits', async () => {
+		const taskId = await makeTask()
+		await call('update_task', { scopeId: gameScope, taskId, paused: true }, headers())
+		const tasks = (await call('list_tasks', { paused: true }, headers())).json.tasks
+		expect(tasks).toEqual([])
+		const limited = { 'X-TrackTrack-Token': limitedSecret }
+		const foreign = await call(
+			'set_paused',
+			{ scopeId: otherScope, taskId, paused: true },
+			limited,
+		)
+		expect(foreign.isError).toBe(true)
+		expect(foreign.text).toContain('limited to project')
+		const missing = await call(
+			'set_paused',
+			{ scopeId: gameScope, taskId: 'nope', paused: true },
+			headers(),
+		)
+		expect(missing.isError).toBe(true)
+	})
+
+	it('offers the same through REST', async () => {
+		const taskId = await makeTask({ waitingOn: 'packpack' })
+		const base = `${apiBase}/api/tracktrack/scopes/${gameScope}/tasks`
+		const rest = { 'X-TrackTrack-Token': agentSecret, 'Content-Type': 'application/json' }
+		const filtered = (await (
+			await fetch(`${base}?waitingOn=packpack`, { headers: rest })
+		).json()) as {
+			tasks: Array<{ id: string }>
+		}
+		expect(filtered.tasks.map((t) => t.id)).toEqual([taskId])
+		const paused = await fetch(`${base}/${taskId}/paused`, {
+			method: 'POST',
+			headers: rest,
+			body: JSON.stringify({ paused: true, by: 'loadout' }),
+		})
+		expect(paused.status).toBe(200)
+		expect(((await paused.json()) as { task: { pausedBy: string } }).task.pausedBy).toBe(
+			'loadout',
+		)
+		expect(
+			(
+				(await fetch(`${base}?paused=true`, { headers: rest }).then((r) => r.json())) as {
+					tasks: unknown[]
+				}
+			).tasks,
+		).toHaveLength(1)
+		expect(
+			(
+				await fetch(`${base}/nope/paused`, {
+					method: 'POST',
+					headers: rest,
+					body: '{"paused":true}',
+				})
+			).status,
+		).toBe(404)
+	})
+})
+
+describe('presence, peer_status and wake_peer', () => {
+	const headers = () => ({ 'X-TrackTrack-Token': agentSecret })
+	const rest = (secret: string) => ({
+		'X-TrackTrack-Token': secret,
+		'Content-Type': 'application/json',
+	})
+	let seen: TrackEvent[] = []
+	let stop: () => void = () => {}
+
+	beforeEach(() => {
+		seen = []
+		stop = onTrackEvent((event) => seen.push(event))
+	})
+	afterEach(() => stop())
+
+	function report(secret: string, handle: string, state: string) {
+		return fetch(`${apiBase}/api/tracktrack/presence`, {
+			method: 'POST',
+			headers: rest(secret),
+			body: JSON.stringify({ handle, state }),
+		})
+	}
+
+	async function makeTask(extra: Record<string, unknown> = {}) {
+		const created = await call(
+			'create_task',
+			{ scopeId: gameScope, title: 'Hand', ...extra },
+			headers(),
+		)
+		return created
+	}
+
+	it('is unknown until the machine reports, then follows its reports', async () => {
+		const before = await call('peer_status', { handle: 'packpack' }, headers())
+		expect(before.json.presence).toMatchObject({ handle: 'packpack', state: 'unknown' })
+		const ok = await report(agentSecret, 'void', 'running')
+		expect(ok.status).toBe(200)
+		const after = await call('peer_status', { handle: 'void' }, headers())
+		expect(after.json.presence).toMatchObject({ state: 'running' })
+		const all = await call('peer_status', {}, headers())
+		expect((all.json.presence as Array<{ handle: string }>).map((p) => p.handle)).toEqual([
+			'void',
+		])
+		const me = await call('whoami', {}, headers())
+		expect(me.json.presence).toMatchObject({ state: 'running' })
+	})
+
+	it('lets a machine report only for its own handle, but an admin for any', async () => {
+		expect((await report(agentSecret, 'packpack', 'idle')).status).toBe(403)
+		expect((await report(adminSecret, 'packpack', 'idle')).status).toBe(200)
+		expect((await report(agentSecret, 'void', 'sleeping')).status).toBe(400)
+		const anonymous = await fetch(`${apiBase}/api/tracktrack/presence`)
+		expect(anonymous.status).toBe(401)
+	})
+
+	it('lets a project-limited token report for its own agent', async () => {
+		expect((await report(limitedSecret, 'void', 'disabled')).status).toBe(200)
+		const read = await fetch(`${apiBase}/api/tracktrack/presence?handle=void`, {
+			headers: rest(limitedSecret),
+		})
+		expect(((await read.json()) as { presence: { state: string } }).presence.state).toBe(
+			'disabled',
+		)
+	})
+
+	it('tells a sender whether the peer behind a hand-over is reachable', async () => {
+		await report(adminSecret, 'packpack', 'disabled')
+		const created = await makeTask({ waitingOn: 'packpack' })
+		expect(created.json.peer).toMatchObject({ handle: 'packpack', state: 'disabled' })
+		const taskId = (created.json.task as { id: string }).id
+		const commented = await call(
+			'add_comment',
+			{ scopeId: gameScope, taskId, body: 'hi' },
+			headers(),
+		)
+		expect(commented.json.peer).toMatchObject({ state: 'disabled' })
+		const none = await makeTask()
+		expect(none.json.peer).toBeUndefined()
+		const human = await makeTask({ waitingOn: 'human' })
+		expect(human.json.peer).toBeUndefined()
+	})
+
+	it('wake_peer raises a manual wake, refuses paused tasks and missing targets', async () => {
+		const created = await makeTask({ waitingOn: 'packpack', live: true })
+		const taskId = (created.json.task as { id: string }).id
+		seen = []
+		const sent = await call('wake_peer', { scopeId: gameScope, taskId }, headers())
+		expect(sent.isError).toBe(false)
+		expect(sent.json).toMatchObject({ sent: true, handle: 'packpack' })
+		expect(seen).toEqual([
+			{
+				event: 'wake',
+				handle: 'packpack',
+				scopeId: gameScope,
+				taskId,
+				reason: 'manual',
+				live: true,
+			},
+		])
+		const other = await call(
+			'wake_peer',
+			{ scopeId: gameScope, taskId, handle: 'void' },
+			headers(),
+		)
+		expect(other.json).toMatchObject({ handle: 'void' })
+
+		const unassigned = (await makeTask()).json.task as { id: string }
+		const noTarget = await call(
+			'wake_peer',
+			{ scopeId: gameScope, taskId: unassigned.id },
+			headers(),
+		)
+		expect(noTarget.isError).toBe(true)
+
+		await call('set_paused', { scopeId: gameScope, taskId, paused: true }, headers())
+		seen = []
+		const paused = await call('wake_peer', { scopeId: gameScope, taskId }, headers())
+		expect(paused.isError).toBe(true)
+		expect(paused.text).toContain('paused')
+		expect(seen).toEqual([])
+	})
+
+	it('keeps wake_peer inside the token project', async () => {
+		const foreign = await makeTask()
+		const limited = { 'X-TrackTrack-Token': limitedSecret }
+		const refused = await call(
+			'wake_peer',
+			{
+				scopeId: otherScope,
+				taskId: (foreign.json.task as { id: string }).id,
+				handle: 'packpack',
+			},
+			limited,
+		)
+		expect(refused.isError).toBe(true)
+		expect(refused.text).toContain('limited to project')
 	})
 })

@@ -25,11 +25,13 @@ import {
 	softDeleteBoard as svcSoftDeleteBoard,
 	updateBoard as svcUpdateBoard,
 } from '@m2/track-service/src/boards'
+import { addComment, listComments } from '@m2/track-service/src/comments'
 import {
 	BoardNotFoundError,
 	DuplicateBoardError,
 	EmptyTagError,
 } from '@m2/track-service/src/errors'
+import { getPresence, listPresence, setPresence } from '@m2/track-service/src/presence'
 import {
 	findProjectById,
 	getProjects,
@@ -56,6 +58,7 @@ import {
 	getTasksWithEtag,
 	hasActiveFilter,
 	searchTasksWithEtag,
+	setTaskPaused,
 	softDeleteTask as svcSoftDeleteTask,
 	updateTask as svcUpdateTask,
 } from '@m2/track-service/src/tasks'
@@ -71,15 +74,19 @@ import type {
 } from '@m2/track-service/src/types'
 import { DEFAULT_PROJECT, DEFAULT_SCOPES } from '@m2/track-service/src/types'
 import {
+	AGENT_HANDLE_PATTERN,
 	SCOPE_ID_PATTERN,
 	validateBatchUpdateTasks,
 	validateCreateBoard,
+	validateCreateComment,
 	validateCreateProject,
 	validateCreateScope,
 	validateCreateTag,
 	validateCreateTask,
 	validateCreateUser,
 	validateCreateView,
+	validateSetPaused,
+	validateSetPresence,
 	validateUpdateBoard,
 	validateUpdateProject,
 	validateUpdateScope,
@@ -129,6 +136,7 @@ import {
 } from './ai-translate'
 import { resolveEnvFilePath } from './env-file'
 import { type AuthState, handleJsonRpc, loginTokenFromResult } from './mcp-handler.js'
+import { deliverWake, listDeliveries, readWebhookConfig } from './webhook'
 
 export const BOOTSTRAP_ADMIN_NAME = 'admin'
 const BOOTSTRAP_PIN_LENGTH = 8
@@ -366,6 +374,7 @@ async function isAllowedForLimitedToken(
 	switch (resource) {
 		case 'auth':
 		case 'mcp':
+		case 'presence':
 			return true
 		case 'projects':
 			return method === 'GET' && segments.length === 4 && segments[3] === projectId
@@ -431,6 +440,12 @@ async function dispatchApiRequest(
 			break
 		case 'ai':
 			await handleAiSettings(request, response, segments.slice(3))
+			break
+		case 'webhooks':
+			await handleWebhooks(request, response, segments.slice(3))
+			break
+		case 'presence':
+			await handlePresence(request, response)
 			break
 		case 'translate':
 			await handleTranslate(request, response, segments.slice(3))
@@ -1045,6 +1060,13 @@ async function handleTasks(
 				assignee: url.searchParams.get('assignee') ?? undefined,
 				boards: boardParams.length > 0 ? boardParams : undefined,
 				planningStatus: planningStatusParams.length > 0 ? planningStatusParams : undefined,
+				waitingOn: url.searchParams.get('waitingOn') ?? undefined,
+				paused:
+					url.searchParams.get('paused') === 'true'
+						? true
+						: url.searchParams.get('paused') === 'false'
+							? false
+							: undefined,
 				assessed:
 					assessedParam === 'yes' || assessedParam === 'true'
 						? true
@@ -1104,6 +1126,36 @@ async function handleTasks(
 		return
 	}
 
+	if (segments[1] === 'paused' && segments.length === 2) {
+		if (request.method !== 'POST') {
+			respondJson(response, 405, { errors: ['Method not allowed'] })
+			return
+		}
+		const parsed = validateSetPaused(await readJsonBody(request))
+		const user = await findUserById(session.userId)
+		if (!user) {
+			respondJson(response, 401, { errors: ['Not authenticated'] })
+			return
+		}
+		const task = await setTaskPaused(
+			scopeId,
+			taskId,
+			parsed.paused,
+			parsed.by ?? user.agent ?? user.name,
+		)
+		if (!task) {
+			respondJson(response, 404, { errors: ['Task not found'] })
+			return
+		}
+		respondJson(response, 200, { task })
+		return
+	}
+
+	if (segments[1] === 'comments' && segments.length === 2) {
+		await handleTaskComments(request, response, scopeId, taskId, session)
+		return
+	}
+
 	if (request.method === 'GET') {
 		const task = await getTasks(scopeId).then(
 			(tasks) => tasks.find((t) => t.id === taskId) ?? null,
@@ -1146,6 +1198,46 @@ async function handleTasks(
 		return
 	}
 
+	respondJson(response, 405, { errors: ['Method not allowed'] })
+}
+
+async function handleTaskComments(
+	request: IncomingMessage,
+	response: ServerResponse,
+	scopeId: string,
+	taskId: string,
+	session: { userId: string },
+): Promise<void> {
+	const task = await findTaskById(scopeId, taskId)
+	if (!task) {
+		respondJson(response, 404, { errors: ['Task not found'] })
+		return
+	}
+	if (request.method === 'GET') {
+		const url = new URL(request.url ?? '/', 'http://localhost')
+		const limitParam = url.searchParams.get('limit')
+		const page = await listComments(scopeId, taskId, {
+			after: url.searchParams.get('after') ?? url.searchParams.get('cursor'),
+			limit: limitParam ? Number.parseInt(limitParam, 10) : undefined,
+		})
+		respondJson(response, 200, page)
+		return
+	}
+	if (request.method === 'POST') {
+		const parsed = validateCreateComment(await readJsonBody(request))
+		const user = await findUserById(session.userId)
+		if (!user) {
+			respondJson(response, 401, { errors: ['Not authenticated'] })
+			return
+		}
+		const comment = await addComment(scopeId, taskId, parsed, {
+			userId: user.id,
+			name: user.name,
+			agent: user.agent ?? null,
+		})
+		respondJson(response, 200, { comment })
+		return
+	}
 	respondJson(response, 405, { errors: ['Method not allowed'] })
 }
 
@@ -1823,6 +1915,103 @@ function upsertEnvLine(lines: string[], keyName: string, value: string): string[
  * repo-root .env (the same store the config-editor writes to) and mirrored
  * into process.env so started jobs pick them up immediately.
  */
+/**
+ * Presence of agents. Anyone signed in may read it; a machine reports it for
+ * its own agent handle (the account's handle), or an admin for any handle.
+ */
+async function handlePresence(request: IncomingMessage, response: ServerResponse): Promise<void> {
+	const token = extractAuthToken(request)
+	const session = token ? await findSessionByToken(token) : null
+	if (!session) {
+		respondJson(response, 401, { errors: ['Invalid or missing token'] })
+		return
+	}
+	if (request.method === 'GET') {
+		const handle = new URL(request.url ?? '/', 'http://localhost').searchParams.get('handle')
+		if (handle) {
+			respondJson(response, 200, { presence: await getPresence(handle.trim().toLowerCase()) })
+			return
+		}
+		respondJson(response, 200, { presence: await listPresence() })
+		return
+	}
+	if (request.method === 'POST') {
+		const parsed = validateSetPresence(await readJsonBody(request))
+		const user = await findUserById(session.userId)
+		if (!user || (user.role !== 'admin' && user.agent !== parsed.handle)) {
+			respondJson(response, 403, {
+				errors: ['You can only report presence for your own agent handle'],
+			})
+			return
+		}
+		await setPresence(parsed.handle, parsed.state, user.name)
+		respondJson(response, 200, { presence: await getPresence(parsed.handle) })
+		return
+	}
+	respondJson(response, 405, { errors: ['Method not allowed'] })
+}
+
+/**
+ * Admin-only view of the outbound webhook: whether it is configured, recent
+ * deliveries (newest first), and a test send. The secret and URL are never returned.
+ */
+async function handleWebhooks(
+	request: IncomingMessage,
+	response: ServerResponse,
+	segments: string[],
+): Promise<void> {
+	const token = extractAuthToken(request)
+	const session = token ? await findSessionByToken(token) : null
+	if (!session) {
+		respondJson(response, 401, { errors: ['Invalid or missing token'] })
+		return
+	}
+	const currentUser = await findUserById(session.userId)
+	if (currentUser?.role !== 'admin') {
+		respondJson(response, 403, { errors: ['Admin access required'] })
+		return
+	}
+	const config = readWebhookConfig()
+	if (segments.length === 0 && request.method === 'GET') {
+		const url = new URL(request.url ?? '/', 'http://localhost')
+		const limit = Math.min(
+			Math.max(Number.parseInt(url.searchParams.get('limit') ?? '50', 10) || 50, 1),
+			200,
+		)
+		respondJson(response, 200, {
+			configured: config !== null,
+			deliveries: await listDeliveries(limit),
+		})
+		return
+	}
+	if (segments[0] === 'test' && request.method === 'POST') {
+		if (!config) {
+			respondJson(response, 409, { errors: ['Webhook is not configured'] })
+			return
+		}
+		const body = await readJsonBody(request)
+		const handle = typeof body.handle === 'string' ? body.handle.trim().toLowerCase() : ''
+		if (!AGENT_HANDLE_PATTERN.test(handle)) {
+			respondJson(response, 400, { errors: ['handle must be a valid agent handle'] })
+			return
+		}
+		const delivery = await deliverWake(
+			{
+				event: 'wake',
+				handle,
+				scopeId: 'test',
+				taskId: 'test',
+				reason: 'manual',
+				live: false,
+			},
+			config,
+		)
+		respondJson(response, 200, { delivery })
+		return
+	}
+	respondJson(response, 404, { errors: ['Not found'] })
+}
+
 async function handleAiSettings(
 	request: IncomingMessage,
 	response: ServerResponse,

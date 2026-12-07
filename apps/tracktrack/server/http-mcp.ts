@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { initStorage } from '@m2/track-service/src/storage/index'
 import { loadTrackTrackEnv } from './env-file'
 import { handleMcp } from './routes'
+import { startWebhookDelivery } from './webhook'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const workspaceRoot = resolve(__dirname, '../../..')
@@ -41,6 +42,9 @@ function respondJson(response: ServerResponse, statusCode: number, payload: unkn
 	response.setHeader('Content-Type', 'application/json')
 	response.end(JSON.stringify(payload))
 }
+
+// Writes made through MCP raise events in this process, so it delivers them.
+startWebhookDelivery()
 
 const server = createServer(async (request, response) => {
 	try {

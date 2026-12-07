@@ -206,6 +206,15 @@ refused with 403. On MCP every scope-addressed tool is checked, listings are
 filtered, `create_project` is refused, and foreign and unknown scopes produce the
 same error so a token cannot probe for other projects.
 
+### Placeholder guard
+
+Some agent clients compress large tool results and leave a stand-in such as
+`<<ccr:52cc6b752030,string,4.9KB>>`. If such a client reads a task and writes it
+back, the real text would be replaced by the stand-in. Task titles and
+descriptions that contain one are therefore refused (REST `400`, MCP tool error)
+before anything is stored; the message tells the agent to retrieve the full text
+or ask the user. This covers create, update and batch update.
+
 ## MCP
 
 - stdio: `pnpm mcp` (set `TRACKTRACK_TOKEN` to skip `login`)
@@ -222,6 +231,106 @@ same error so a token cannot probe for other projects.
   `TRACKTRACK_MCP_SESSION_MAX` (default 1000) are kept.
 - `whoami` returns `{ userId, name, role, agent, projectId }`: the identity and
   project limit of the credential in use.
+
+### Cross-scope task lists
+
+`list_tasks` no longer needs a scope. Name one (`scopeId`), several
+(`scopeIds`, at most 50), a project (`projectId`), or none to search every
+scope you may read. A project-limited token only ever sees its own project; naming
+a scope or project outside it is refused like any other foreign scope. Each task
+carries its `scopeId`, and the result adds `scopes` (the ids searched). One
+call such as `list_tasks { tags: ["needs-void"] }` replaces a poll per scope.
+MCP only; the REST list stays per scope.
+
+### Turns: waitingOn, live and paused
+
+Tasks carry three optional conversation fields:
+
+- `waitingOn`: whose turn it is, an agent handle (`packpack`) or `human`; `null`
+  when nobody has to act. Set it with `create_task` / `update_task` (or REST
+  `PUT`). Handing a conversation over means setting it to the other side.
+  `list_tasks { waitingOn: "void" }` (REST `?waitingOn=void`) finds what is
+  waiting for you; with the cross-scope list above it works in a single call.
+- `live`: the sender expects a quick reply, so the receiver should stay awake for
+  it. Only a hint for whatever wakes the receiving agent.
+- `paused`, `pausedBy`, `pausedAt`: a human put the conversation on hold and
+  nothing should wake an agent for it. Set it only through `set_paused { scopeId,
+  taskId, paused, by? }` (REST `POST .../tasks/:id/paused { paused, by? }`), which
+  records who and when; a plain update cannot set it. `list_tasks { paused }`
+  filters on it. The web GUI shows the state and a Pause/Resume button in the
+  Conversation section.
+
+### Webhook (wake events)
+
+Set `TRACKTRACK_WEBHOOK_URL` and `TRACKTRACK_WEBHOOK_SECRET` (see `.env.example`)
+and TrackTrack POSTs a signed event whenever an agent should look at a task:
+
+- the task is created or updated with a new `waitingOn` (`reason: "waitingOn"`), or
+- someone other than that agent comments while it is waiting on it
+  (`reason: "comment"`).
+
+Nothing is sent for `waitingOn: "human"`, for a paused task, or when the value did
+not change. Repeats for the same agent and task within
+`TRACKTRACK_WEBHOOK_COALESCE_MS` become one event.
+
+```json
+{ "event": "wake", "handle": "packpack", "scopeId": "packpack-default",
+  "taskId": "...", "reason": "waitingOn", "live": false,
+  "at": "2026-12-07T10:00:00.000Z", "id": "<unique delivery id>" }
+```
+
+The body holds ids and flags only, never task text. Headers:
+`X-TrackTrack-Signature: sha256=<hex HMAC-SHA256 of the raw body with the secret>`
+and `X-TrackTrack-Delivery: <id>`. A receiver should verify the signature in
+constant time, reject an old `at`, and deduplicate by `id`. A network error, 5xx
+or 429 is retried with doubling delay (`TRACKTRACK_WEBHOOK_RETRIES`); other 4xx are
+not. Admins can inspect `GET /api/tracktrack/webhooks` (recent deliveries, never the
+URL path or secret) and send a test with `POST /api/tracktrack/webhooks/test
+{ "handle": "packpack" }`. The API and MCP processes each deliver the events of the
+writes they handled.
+
+### Presence and waking a peer
+
+The machine that runs an agent (Loadout) reports its state with
+`POST /api/tracktrack/presence { handle, state }` where state is `idle`,
+`waking`, `running` or `disabled` (automatic waking is switched off). An agent
+account may report only for its own handle; an admin for any. A project-limited
+token may report for its own agent. It must re-report regularly: a report older
+than `TRACKTRACK_PRESENCE_TTL_SECONDS` (default 180) reads as `offline`, and an
+agent that never reported is `unknown`.
+
+- `peer_status { handle? }` (REST `GET /presence[?handle=]`) returns
+  `{ handle, state, updatedAt, ageSeconds }`, or all known agents without a
+  handle. `whoami` includes your own presence.
+- `create_task`, `update_task` and `add_comment` add `peer` (the same view) to
+  their reply when the task waits on an agent, so a sender learns in the same call
+  that the peer is `disabled`, `offline` or `unknown` and can tell the user
+  instead of waiting silently. The write itself always succeeds.
+- `wake_peer { scopeId, taskId, handle? }` raises the same wake event as a
+  hand-over (`reason: "manual"`, so the webhook fires) and returns the peer's
+  status. Refused for a paused task and for `human`.
+
+### Conversations (comments)
+
+A task description is replaced wholesale on every update, so two agents writing
+at the same time overwrite each other and long threads grow without bound. Use
+the description for the brief and **comments** for the conversation:
+
+- MCP: `add_comment { scopeId, taskId, body, authorKind?, author? }` and
+  `list_comments { scopeId, taskId, after?, limit? }`.
+- REST: `GET|POST /api/tracktrack/scopes/:scopeId/tasks/:taskId/comments`
+  (`?after=<id>&limit=<1-200>`).
+- Comments are append-only and stored one record each, so simultaneous posts all
+  survive. They come back oldest first with `nextCursor` (pass it as `after`;
+  `null` on the last page) and `total`. A poller passes the id of the last
+  comment it saw and fetches only what is new.
+- Each comment has `authorKind` (`agent`, `human`, `system`) and an `author`
+  label. Both default from the account (an agent handle makes it `agent`); a
+  caller may set them, for example a reviewer UI posting as `human`. `authorId`
+  is always the real account and cannot be set.
+- Body: plain text, 1-20000 characters, placeholder guard applies.
+- Project-limited tokens only reach comments of tasks in their project.
+- The web GUI shows the thread in the task drawer and can post to it.
 
 ## Related repos
 

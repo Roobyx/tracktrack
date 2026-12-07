@@ -1,13 +1,18 @@
 import { findSessionByToken, findUserById } from '@m2/track-service/src/auth'
 import { createBoard, getBoards, softDeleteBoard, updateBoard } from '@m2/track-service/src/boards'
+import { addComment, listComments } from '@m2/track-service/src/comments'
 import { BoardNotFoundError, DuplicateBoardError } from '@m2/track-service/src/errors'
+import { emitWakeForTask, isWakeTarget } from '@m2/track-service/src/events'
+import { getPresence, listPresence } from '@m2/track-service/src/presence'
 import { createProjectWithDefaultScope, getProjects } from '@m2/track-service/src/projects'
 import { addScopeTag, findScopeById, getScopes } from '@m2/track-service/src/scopes'
 import {
 	batchUpdateTasks,
 	createTaskWithNumber,
+	findTaskById,
 	listTasks,
 	searchTasks,
+	setTaskPaused,
 	softDeleteTask,
 	updateTask,
 } from '@m2/track-service/src/tasks'
@@ -22,7 +27,9 @@ import type {
 import {
 	SCOPE_ID_PATTERN,
 	validateBatchUpdateTasks,
+	validateCreateComment,
 	validateCreateTask,
+	validateSetPaused,
 	validateUpdateTask,
 } from '@m2/track-service/src/validation'
 import {
@@ -42,7 +49,12 @@ export type AuthState = {
 }
 
 /** Tools a project-limited token may call without naming a scope (results are filtered). */
-const UNSCOPED_TOOLS_FOR_LIMITED_TOKENS = new Set(['whoami', 'list_scopes', 'list_projects'])
+const UNSCOPED_TOOLS_FOR_LIMITED_TOKENS = new Set([
+	'whoami',
+	'list_scopes',
+	'list_projects',
+	'peer_status',
+])
 
 export type JsonRpcRequest = Record<string, unknown>
 
@@ -142,11 +154,21 @@ export function buildTools() {
 		},
 		{
 			name: 'list_tasks',
-			description: 'List tasks in a scope with optional filters',
+			description:
+				'List tasks with optional filters. Name one scope with scopeId, several with scopeIds, every scope of a project with projectId, or omit all three to search every scope you may read (a project-limited token only sees its own project). Each task carries its scopeId; the result also lists the scopes searched.',
 			inputSchema: {
 				type: 'object',
 				properties: {
 					scopeId: { type: 'string', description: 'Scope ID' },
+					scopeIds: {
+						type: 'array',
+						items: { type: 'string' },
+						description: 'Several scope IDs (at most 50)',
+					},
+					projectId: {
+						type: 'string',
+						description: 'Search every scope of this project',
+					},
 					state: { type: 'string', description: 'Filter by state' },
 					priority: { type: 'string', description: 'Filter by priority' },
 					tags: {
@@ -173,8 +195,17 @@ export function buildTools() {
 						type: 'boolean',
 						description: 'Filter by whether the task has an AI assessment',
 					},
+					waitingOn: {
+						type: 'string',
+						description:
+							'Only tasks waiting on this agent handle (see update_task waitingOn)',
+					},
+					paused: {
+						type: 'boolean',
+						description: 'Only paused (true) or not paused (false) tasks',
+					},
 				},
-				required: ['scopeId'],
+				required: [],
 			},
 		},
 		{
@@ -193,6 +224,16 @@ export function buildTools() {
 					boardId: {
 						type: ['string', 'null'],
 						description: 'Board ID or null for Inbox',
+					},
+					waitingOn: {
+						type: ['string', 'null'],
+						description:
+							'Whose turn it is: an agent handle (e.g. "packpack") or "human"; null when nobody has to act. Setting it hands the conversation over',
+					},
+					live: {
+						type: 'boolean',
+						description:
+							'The sender expects a quick reply, so the receiver should stay awake for it',
 					},
 					planning: {
 						type: 'object',
@@ -222,10 +263,113 @@ export function buildTools() {
 						type: ['string', 'null'],
 						description: 'New board ID or null for Inbox',
 					},
+					waitingOn: {
+						type: ['string', 'null'],
+						description:
+							'Whose turn it is: an agent handle (e.g. "packpack") or "human"; null when nobody has to act. Setting it hands the conversation over',
+					},
+					live: {
+						type: 'boolean',
+						description:
+							'The sender expects a quick reply, so the receiver should stay awake for it',
+					},
 					planning: {
 						type: 'object',
 						description:
 							'Planning fields to merge: implementationStatus (must|maybe|rejected|null), bigArchChange (boolean), bigCodeChange (boolean), effectOnGame (string), ideaRating (1-5|null), difficultyRating (1-5|null), implementationNotes (markdown string)',
+					},
+				},
+				required: ['scopeId', 'taskId'],
+			},
+		},
+		{
+			name: 'peer_status',
+			description:
+				'Whether an agent can be reached right now, as reported by the machine that runs it: idle (reachable), waking, running, disabled (machine up but automatic waking is off), offline (it stopped reporting) or unknown (never reported). Without handle, lists every agent that has reported. Check this before handing work over so you can tell the user the peer is asleep instead of waiting silently.',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					handle: { type: 'string', description: 'Agent handle, e.g. "packpack"' },
+				},
+				required: [],
+			},
+		},
+		{
+			name: 'wake_peer',
+			description:
+				'Ask the machine that runs an agent to start it for a task (same wake event a waitingOn hand-over raises). handle defaults to the task\'s waitingOn. Refused for paused tasks and for "human". Returns the peer\'s current status so you can see whether anything is listening; a disabled or offline peer will not start by itself.',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					scopeId: { type: 'string', description: 'Scope ID' },
+					taskId: { type: 'string', description: 'Task ID' },
+					handle: {
+						type: 'string',
+						description: "Agent handle to wake (default: the task's waitingOn)",
+					},
+				},
+				required: ['scopeId', 'taskId'],
+			},
+		},
+		{
+			name: 'set_paused',
+			description:
+				'Put a task conversation on hold, or release it. While paused nothing should wake an agent for the task. Records who paused it and when (by defaults to your agent handle or name).',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					scopeId: { type: 'string', description: 'Scope ID' },
+					taskId: { type: 'string', description: 'Task ID' },
+					paused: { type: 'boolean', description: 'true to pause, false to resume' },
+					by: {
+						type: 'string',
+						description: 'Optional label of who pauses (max 64 chars)',
+					},
+				},
+				required: ['scopeId', 'taskId', 'paused'],
+			},
+		},
+		{
+			name: 'add_comment',
+			description:
+				'Append a message to a task conversation. Comments are append-only and written independently, so two agents posting at the same time never overwrite each other (update_task replaces the whole description). Use the description for the brief and comments for every turn after it. Plain text, up to 20000 characters; text containing a client compression placeholder is refused.',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					scopeId: { type: 'string', description: 'Scope ID' },
+					taskId: { type: 'string', description: 'Task ID' },
+					body: { type: 'string', description: 'Message text' },
+					authorKind: {
+						type: 'string',
+						enum: ['agent', 'human', 'system'],
+						description:
+							'Optional. Defaults to agent when the account has an agent handle, otherwise human',
+					},
+					author: {
+						type: 'string',
+						description:
+							'Optional display label (max 64 chars). Defaults to the agent handle or account name',
+					},
+				},
+				required: ['scopeId', 'taskId', 'body'],
+			},
+		},
+		{
+			name: 'list_comments',
+			description:
+				'Read a task conversation oldest first, in pages. Pass the returned nextCursor as after to get the next page; pass the id of the last comment you already read as after to fetch only what is new. total is the full count.',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					scopeId: { type: 'string', description: 'Scope ID' },
+					taskId: { type: 'string', description: 'Task ID' },
+					after: {
+						type: 'string',
+						description: 'Comment id (or nextCursor) to continue after',
+					},
+					limit: {
+						type: 'number',
+						description: 'Page size, 1-200 (default 50)',
 					},
 				},
 				required: ['scopeId', 'taskId'],
@@ -423,11 +567,59 @@ async function assertWithinProjectLimit(
 	projectId: string,
 ): Promise<void> {
 	if (UNSCOPED_TOOLS_FOR_LIMITED_TOKENS.has(toolName)) return
+	if (toolName === 'list_tasks' && !hasScopeArgument(args)) return // results are filtered to the project
 	const refusal = `This token is limited to project "${projectId}" and cannot use this tool or scope`
+	if (toolName === 'list_tasks') {
+		const requested = parseScopeIdList(args)
+		if (requested === null) throw new Error(refusal)
+		for (const id of requested) {
+			const scope = await findScopeById(id)
+			if (!scope || scope.projectId !== projectId) throw new Error(refusal)
+		}
+		if (typeof args.projectId === 'string' && args.projectId.trim() !== projectId) {
+			throw new Error(refusal)
+		}
+		return
+	}
 	const scopeId = parseScopeId(args)
 	if (!scopeId) throw new Error(refusal)
 	const scope = await findScopeById(scopeId)
 	if (!scope || scope.projectId !== projectId) throw new Error(refusal)
+}
+
+/** True when a list call names scopes (scopeId or scopeIds) instead of searching everywhere. */
+function hasScopeArgument(args: Record<string, unknown>): boolean {
+	return (
+		(typeof args.scopeId === 'string' && args.scopeId.trim() !== '') ||
+		(Array.isArray(args.scopeIds) && args.scopeIds.length > 0) ||
+		(typeof args.projectId === 'string' && args.projectId.trim() !== '')
+	)
+}
+
+/** Maximum number of scopes one list_tasks call may name. */
+const MAX_LIST_SCOPES = 50
+
+/** Valid scope ids named by scopeId/scopeIds; null if any is malformed or there are too many. */
+function parseScopeIdList(args: Record<string, unknown>): string[] | null {
+	const ids: string[] = []
+	if (typeof args.scopeId === 'string' && args.scopeId.trim()) ids.push(args.scopeId.trim())
+	if (Array.isArray(args.scopeIds)) {
+		for (const value of args.scopeIds) {
+			if (typeof value !== 'string') return null
+			ids.push(value.trim())
+		}
+	}
+	if (ids.length > MAX_LIST_SCOPES) return null
+	if (!ids.every((id) => SCOPE_ID_PATTERN.test(id))) return null
+	return [...new Set(ids)]
+}
+
+/**
+ * Reachability of the agent a task waits on, so a hand-over reports an asleep
+ * peer in the same reply instead of leaving the sender to wait silently.
+ */
+async function peerFor(waitingOn: string | null | undefined) {
+	return isWakeTarget(waitingOn) ? { peer: await getPresence(waitingOn) } : {}
 }
 
 function parseScopeId(args: Record<string, unknown>): string | null {
@@ -469,6 +661,9 @@ function parseUpdateArgs(args: Record<string, unknown>): UpdateTaskInput {
 		updates.assignee = typeof args.assignee === 'string' ? args.assignee : null
 	if (args.boardId !== undefined)
 		updates.boardId = typeof args.boardId === 'string' ? args.boardId : null
+	if (args.waitingOn !== undefined)
+		updates.waitingOn = typeof args.waitingOn === 'string' ? args.waitingOn : null
+	if (typeof args.live === 'boolean') updates.live = args.live
 	const planning = parsePlanningArgs(args.planning)
 	if (planning) updates.planning = planning
 	return updates
@@ -496,6 +691,7 @@ export async function handleToolCall(
 				role: user.role,
 				agent: user.agent ?? null,
 				projectId,
+				...(user.agent ? { presence: await getPresence(user.agent) } : {}),
 			})
 		}
 
@@ -584,9 +780,26 @@ export async function handleToolCall(
 
 		case 'list_tasks': {
 			await ensureAuth(auth)
-			const scopeId = parseScopeId(args)
-			if (!scopeId) {
-				return mcpError('scopeId is required')
+			const named = parseScopeIdList(args)
+			if (named === null) {
+				return mcpError(
+					`scopeId/scopeIds must be valid scope ids (at most ${MAX_LIST_SCOPES})`,
+				)
+			}
+			let scopeIds = named
+			if (scopeIds.length === 0) {
+				const projectFilter =
+					typeof args.projectId === 'string' && args.projectId.trim()
+						? args.projectId.trim()
+						: undefined
+				if (
+					callerProject &&
+					projectFilter !== undefined &&
+					projectFilter !== callerProject
+				) {
+					return mcpSuccess({ tasks: [], scopes: [] })
+				}
+				scopeIds = (await getScopes(callerProject ?? projectFilter)).map((s) => s.id)
 			}
 			const filter: TaskFilter = {}
 			if (typeof args.state === 'string' && args.state) filter.states = [args.state]
@@ -602,8 +815,11 @@ export async function handleToolCall(
 					(s): s is string => typeof s === 'string',
 				)
 			if (typeof args.assessed === 'boolean') filter.assessed = args.assessed
-			const tasks = await listTasks(scopeId, filter)
-			return mcpSuccess({ tasks })
+			if (typeof args.waitingOn === 'string' && args.waitingOn)
+				filter.waitingOn = args.waitingOn
+			if (typeof args.paused === 'boolean') filter.paused = args.paused
+			const tasks = (await Promise.all(scopeIds.map((id) => listTasks(id, filter)))).flat()
+			return mcpSuccess({ tasks, scopes: scopeIds })
 		}
 
 		case 'create_task': {
@@ -627,13 +843,17 @@ export async function handleToolCall(
 				...(args.boardId !== undefined
 					? { boardId: typeof args.boardId === 'string' ? args.boardId : null }
 					: {}),
+				...(args.waitingOn !== undefined
+					? { waitingOn: typeof args.waitingOn === 'string' ? args.waitingOn : null }
+					: {}),
+				...(typeof args.live === 'boolean' ? { live: args.live } : {}),
 			}
 			const planning = parsePlanningArgs(args.planning)
 			if (planning) input.planning = planning
 			const validated = validateCreateTask(input)
 			try {
 				const task = await createTaskWithNumber(scopeId, validated, userId)
-				return mcpSuccess({ task })
+				return mcpSuccess({ task, ...(await peerFor(task.waitingOn)) })
 			} catch (error) {
 				if (error instanceof BoardNotFoundError) {
 					return mcpError('Unknown boardId')
@@ -656,13 +876,92 @@ export async function handleToolCall(
 				if (!task) {
 					return mcpError('Task not found')
 				}
-				return mcpSuccess({ task })
+				return mcpSuccess({ task, ...(await peerFor(task.waitingOn)) })
 			} catch (error) {
 				if (error instanceof BoardNotFoundError) {
 					return mcpError('Unknown boardId')
 				}
 				throw error
 			}
+		}
+
+		case 'peer_status': {
+			await ensureAuth(auth)
+			const handle = typeof args.handle === 'string' ? args.handle.trim().toLowerCase() : ''
+			if (handle) return mcpSuccess({ presence: await getPresence(handle) })
+			return mcpSuccess({ presence: await listPresence() })
+		}
+
+		case 'wake_peer': {
+			await ensureAuth(auth)
+			const scopeId = parseScopeId(args)
+			const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
+			if (!scopeId || !taskId) return mcpError('scopeId and taskId are required')
+			const task = await findTaskById(scopeId, taskId)
+			if (!task) return mcpError('Task not found')
+			const handle =
+				typeof args.handle === 'string' && args.handle.trim()
+					? args.handle.trim().toLowerCase()
+					: (task.waitingOn ?? '')
+			if (!isWakeTarget(handle)) {
+				return mcpError('No agent to wake: pass handle or set waitingOn to an agent handle')
+			}
+			if (task.paused) return mcpError('Task is paused: resume it before waking anyone')
+			emitWakeForTask(task, handle, 'manual')
+			return mcpSuccess({ sent: true, handle, peer: await getPresence(handle) })
+		}
+
+		case 'set_paused': {
+			const { userId } = await ensureAuth(auth)
+			const scopeId = parseScopeId(args)
+			const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
+			if (!scopeId || !taskId) return mcpError('scopeId and taskId are required')
+			const input = validateSetPaused({ paused: args.paused, by: args.by })
+			const user = await findUserById(userId)
+			if (!user) return mcpError('User not found')
+			const task = await setTaskPaused(
+				scopeId,
+				taskId,
+				input.paused,
+				input.by ?? user.agent ?? user.name,
+			)
+			if (!task) return mcpError('Task not found')
+			return mcpSuccess({ task })
+		}
+
+		case 'add_comment': {
+			const { userId } = await ensureAuth(auth)
+			const scopeId = parseScopeId(args)
+			const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
+			if (!scopeId || !taskId) return mcpError('scopeId and taskId are required')
+			const commented = await findTaskById(scopeId, taskId)
+			if (!commented) return mcpError('Task not found')
+			const input = validateCreateComment({
+				body: args.body,
+				authorKind: args.authorKind,
+				author: args.author,
+			})
+			const user = await findUserById(userId)
+			if (!user) return mcpError('User not found')
+			const comment = await addComment(scopeId, taskId, input, {
+				userId: user.id,
+				name: user.name,
+				agent: user.agent ?? null,
+			})
+			return mcpSuccess({ comment, ...(await peerFor(commented.waitingOn)) })
+		}
+
+		case 'list_comments': {
+			await ensureAuth(auth)
+			const scopeId = parseScopeId(args)
+			const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
+			if (!scopeId || !taskId) return mcpError('scopeId and taskId are required')
+			if (!(await findTaskById(scopeId, taskId))) return mcpError('Task not found')
+			const page = await listComments(scopeId, taskId, {
+				after: typeof args.after === 'string' && args.after ? args.after : null,
+				limit: typeof args.limit === 'number' ? args.limit : undefined,
+			})
+			return mcpSuccess(page)
 		}
 
 		case 'delete_task': {
