@@ -52,3 +52,14 @@ while open, author-kind styling, a send box).
 
 MCP only; no REST or GUI change is required. `list_tasks` accepts `scopeIds`,
 `projectId` or no scope at all, and returns `{ tasks, scopes }`.
+
+## Change 4: waitingOn, live, paused (app 0.20.2, track-service 0.12.1)
+
+Task gains optional `waitingOn` (agent handle | "human" | null), `live` (bool),
+`paused`, `pausedBy`, `pausedAt`. `PUT /tasks/:id` and `POST /tasks` accept
+`waitingOn` and `live`; `POST /tasks/:id/paused { paused, by? }` sets the pause;
+`GET /tasks?waitingOn=<h>&paused=true|false` filters.
+
+Needed in the config-editor: add the fields to its task type and show the waiting
+chip, the paused state and a Pause/Resume button in the task drawer (see
+`TaskComments.tsx`).

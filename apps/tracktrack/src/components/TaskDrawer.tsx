@@ -204,7 +204,7 @@ function TaskReadView({ task }: { task: Task }) {
 				}
 			</div>
 
-			${task.id && task.scopeId && html`<${TaskComments} scopeId=${task.scopeId} taskId=${task.id} />`}
+			${task.id && task.scopeId && html`<${TaskComments} task=${task} />`}
 
 			${
 				hasPlanning &&

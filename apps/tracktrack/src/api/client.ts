@@ -326,6 +326,11 @@ export const api = {
 			method: 'POST',
 			body: JSON.stringify({ body }),
 		}).then((r) => r.comment),
+	setTaskPaused: (scopeId: string, id: string, paused: boolean) =>
+		request<{ task: Task }>(`/scopes/${scopeId}/tasks/${id}/paused`, {
+			method: 'POST',
+			body: JSON.stringify({ paused }),
+		}).then((r) => r.task),
 	deleteTask: (scopeId: string, id: string) =>
 		request(`/scopes/${scopeId}/tasks/${id}`, { method: 'DELETE' }),
 	batchUpdateTasks: (scopeId: string, taskIds: string[], set: UpdateTaskInput) =>

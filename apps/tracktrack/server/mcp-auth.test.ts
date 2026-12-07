@@ -449,3 +449,134 @@ describe('cross-scope list_tasks', () => {
 		expect(foreignProject.isError).toBe(true)
 	})
 })
+
+describe('waitingOn, live and paused', () => {
+	const headers = () => ({ 'X-TrackTrack-Token': agentSecret })
+
+	async function makeTask(extra: Record<string, unknown> = {}) {
+		const created = await call(
+			'create_task',
+			{ scopeId: gameScope, title: 'Turn', ...extra },
+			headers(),
+		)
+		return (created.json as { task: { id: string } }).task.id
+	}
+
+	it('stores whose turn it is and filters by it', async () => {
+		const first = await makeTask({ waitingOn: 'packpack', live: true })
+		await makeTask({ waitingOn: 'void' })
+		await makeTask()
+		const mine = await call('list_tasks', { waitingOn: 'packpack' }, headers())
+		const tasks = mine.json.tasks as Array<{ id: string; waitingOn: string; live: boolean }>
+		expect(tasks.map((t) => t.id)).toEqual([first])
+		expect(tasks[0]).toMatchObject({ waitingOn: 'packpack', live: true })
+
+		const handedOver = await call(
+			'update_task',
+			{ scopeId: gameScope, taskId: first, waitingOn: 'void', live: false },
+			headers(),
+		)
+		expect(handedOver.isError).toBe(false)
+		const cleared = await call(
+			'update_task',
+			{ scopeId: gameScope, taskId: first, waitingOn: null },
+			headers(),
+		)
+		expect((cleared.json.task as { waitingOn: string | null }).waitingOn).toBeNull()
+		const none = await call('list_tasks', { waitingOn: 'packpack' }, headers())
+		expect(none.json.tasks).toEqual([])
+	})
+
+	it('rejects a waitingOn that is not a handle', async () => {
+		const bad = await call(
+			'create_task',
+			{ scopeId: gameScope, title: 'x', waitingOn: 'Not A Handle!' },
+			headers(),
+		)
+		expect(bad.isError).toBe(true)
+	})
+
+	it('pauses and resumes with who and when, and filters by paused', async () => {
+		const taskId = await makeTask()
+		const paused = await call(
+			'set_paused',
+			{ scopeId: gameScope, taskId, paused: true },
+			headers(),
+		)
+		expect(paused.json.task).toMatchObject({ paused: true, pausedBy: 'void' })
+		expect((paused.json.task as { pausedAt: string }).pausedAt).toBeTruthy()
+		const onHold = await call('list_tasks', { paused: true }, headers())
+		expect((onHold.json.tasks as Array<{ id: string }>).map((t) => t.id)).toEqual([taskId])
+		const labelled = await call(
+			'set_paused',
+			{ scopeId: gameScope, taskId, paused: true, by: 'reviewer' },
+			headers(),
+		)
+		expect(labelled.json.task).toMatchObject({ pausedBy: 'reviewer' })
+		const resumed = await call(
+			'set_paused',
+			{ scopeId: gameScope, taskId, paused: false },
+			headers(),
+		)
+		expect(resumed.json.task).toMatchObject({ paused: false, pausedBy: null, pausedAt: null })
+		expect((await call('list_tasks', { paused: true }, headers())).json.tasks).toEqual([])
+	})
+
+	it('cannot be forged through a plain update and respects project limits', async () => {
+		const taskId = await makeTask()
+		await call('update_task', { scopeId: gameScope, taskId, paused: true }, headers())
+		const tasks = (await call('list_tasks', { paused: true }, headers())).json.tasks
+		expect(tasks).toEqual([])
+		const limited = { 'X-TrackTrack-Token': limitedSecret }
+		const foreign = await call(
+			'set_paused',
+			{ scopeId: otherScope, taskId, paused: true },
+			limited,
+		)
+		expect(foreign.isError).toBe(true)
+		expect(foreign.text).toContain('limited to project')
+		const missing = await call(
+			'set_paused',
+			{ scopeId: gameScope, taskId: 'nope', paused: true },
+			headers(),
+		)
+		expect(missing.isError).toBe(true)
+	})
+
+	it('offers the same through REST', async () => {
+		const taskId = await makeTask({ waitingOn: 'packpack' })
+		const base = `${apiBase}/api/tracktrack/scopes/${gameScope}/tasks`
+		const rest = { 'X-TrackTrack-Token': agentSecret, 'Content-Type': 'application/json' }
+		const filtered = (await (
+			await fetch(`${base}?waitingOn=packpack`, { headers: rest })
+		).json()) as {
+			tasks: Array<{ id: string }>
+		}
+		expect(filtered.tasks.map((t) => t.id)).toEqual([taskId])
+		const paused = await fetch(`${base}/${taskId}/paused`, {
+			method: 'POST',
+			headers: rest,
+			body: JSON.stringify({ paused: true, by: 'loadout' }),
+		})
+		expect(paused.status).toBe(200)
+		expect(((await paused.json()) as { task: { pausedBy: string } }).task.pausedBy).toBe(
+			'loadout',
+		)
+		expect(
+			(
+				(await fetch(`${base}?paused=true`, { headers: rest }).then((r) => r.json())) as {
+					tasks: unknown[]
+				}
+			).tasks,
+		).toHaveLength(1)
+		expect(
+			(
+				await fetch(`${base}/nope/paused`, {
+					method: 'POST',
+					headers: rest,
+					body: '{"paused":true}',
+				})
+			).status,
+		).toBe(404)
+	})
+})

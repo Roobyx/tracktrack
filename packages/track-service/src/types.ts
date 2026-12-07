@@ -86,6 +86,17 @@ export type Task = {
 	deletedAt?: string | null
 	planning?: TaskPlanning
 	aiAssessment?: AiAssessmentMeta
+	/**
+	 * Whose turn it is: an agent handle (or "human"). Null/absent when nobody
+	 * is expected to act. Changing it is what hands a conversation over.
+	 */
+	waitingOn?: string | null
+	/** The sender expects a quick reply, so the receiver should stay awake for it. */
+	live?: boolean
+	/** A human has put the conversation on hold: nothing should wake an agent for it. */
+	paused?: boolean
+	pausedBy?: string | null
+	pausedAt?: string | null
 }
 
 export type TaskFilter = {
@@ -98,6 +109,8 @@ export type TaskFilter = {
 	boards?: string[]
 	planningStatus?: string[]
 	assessed?: boolean
+	waitingOn?: string
+	paused?: boolean
 }
 
 export type Board = {
@@ -215,6 +228,8 @@ export type CreateTaskInput = {
 	boardId?: string | null
 	relations?: Array<{ type: 'blocks' | 'related' | 'duplicate'; taskId: string }>
 	planning?: TaskPlanningUpdate
+	waitingOn?: string | null
+	live?: boolean
 }
 
 export type UpdateTaskInput = {
@@ -228,6 +243,8 @@ export type UpdateTaskInput = {
 	relations?: Array<{ type: 'blocks' | 'related' | 'duplicate'; taskId: string }>
 	planning?: TaskPlanningUpdate
 	aiAssessment?: AiAssessmentMeta
+	waitingOn?: string | null
+	live?: boolean
 }
 
 export type BatchUpdateTasksInput = {

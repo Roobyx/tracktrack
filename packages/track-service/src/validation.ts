@@ -153,6 +153,11 @@ export const TaskSchema = z.object({
 	deletedAt: z.string().nullable().optional(),
 	planning: TaskPlanningSchema.optional(),
 	aiAssessment: AiAssessmentMetaSchema.optional(),
+	waitingOn: z.string().nullable().optional(),
+	live: z.boolean().optional(),
+	paused: z.boolean().optional(),
+	pausedBy: z.string().nullable().optional(),
+	pausedAt: z.string().nullable().optional(),
 })
 
 /**
@@ -171,6 +176,14 @@ export const StoredTextSchema = z
 	.string()
 	.refine((value) => !CLIENT_PLACEHOLDER_PATTERN.test(value), PLACEHOLDER_REJECTION_MESSAGE)
 
+/** Who a task waits on: an agent handle, or "human". Same shape as an agent handle. */
+export const WaitingOnSchema = AgentHandleSchema
+
+export const SetPausedSchema = z.object({
+	paused: z.boolean(),
+	by: z.string().trim().min(1).max(64).optional(),
+})
+
 export const CreateTaskSchema = z.object({
 	title: StoredTextSchema.pipe(z.string().min(1)),
 	description: StoredTextSchema.optional(),
@@ -188,6 +201,8 @@ export const CreateTaskSchema = z.object({
 		)
 		.optional(),
 	planning: TaskPlanningUpdateSchema.optional(),
+	waitingOn: WaitingOnSchema.nullable().optional(),
+	live: z.boolean().optional(),
 })
 
 export const UpdateTaskSchema = z.object({
@@ -208,6 +223,8 @@ export const UpdateTaskSchema = z.object({
 		.optional(),
 	planning: TaskPlanningUpdateSchema.optional(),
 	aiAssessment: AiAssessmentMetaSchema.optional(),
+	waitingOn: WaitingOnSchema.nullable().optional(),
+	live: z.boolean().optional(),
 })
 
 export const MAX_COMMENT_BODY_LENGTH = 20000
@@ -323,6 +340,9 @@ export function validateCreateTask(data: unknown) {
 }
 export function validateUpdateTask(data: unknown) {
 	return UpdateTaskSchema.parse(data)
+}
+export function validateSetPaused(data: unknown) {
+	return SetPausedSchema.parse(data)
 }
 export function validateCreateComment(data: unknown) {
 	return CreateCommentSchema.parse(data)

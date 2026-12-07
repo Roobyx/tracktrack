@@ -1,4 +1,4 @@
-import type { Comment } from '@m2/track-service/src/types'
+import type { Comment, Task } from '@m2/track-service/src/types'
 import { html } from 'htm/preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api } from '../api/client'
@@ -8,7 +8,10 @@ import { formatRelativeTime } from '../utils'
 /** How often an open thread checks for new comments. */
 const POLL_MS = 5000
 
-export function TaskComments({ scopeId, taskId }: { scopeId: string; taskId: string }) {
+export function TaskComments({ task }: { task: Partial<Task> }) {
+	const scopeId = task.scopeId as string
+	const taskId = task.id as string
+	const [paused, setPaused] = useState(Boolean(task.paused))
 	const [comments, setComments] = useState<Comment[]>([])
 	const [draft, setDraft] = useState('')
 	const [busy, setBusy] = useState(false)
@@ -42,6 +45,19 @@ export function TaskComments({ scopeId, taskId }: { scopeId: string; taskId: str
 		}
 	}, [scopeId, taskId])
 
+	useEffect(() => {
+		setPaused(Boolean(task.paused))
+	}, [task.id, task.paused])
+
+	async function togglePause() {
+		try {
+			const updated = await api.setTaskPaused(scopeId, taskId, !paused)
+			setPaused(Boolean(updated.paused))
+		} catch (err) {
+			reportError('Pause failed', err)
+		}
+	}
+
 	async function send() {
 		const body = draft.trim()
 		if (!body || busy) return
@@ -59,7 +75,12 @@ export function TaskComments({ scopeId, taskId }: { scopeId: string; taskId: str
 
 	return html`
 		<div class="detail-section comments">
-			<h5>Conversation${comments.length > 0 ? ` (${comments.length})` : ''}</h5>
+			<div class="detail-section-head">
+				<h5>Conversation${comments.length > 0 ? ` (${comments.length})` : ''}</h5>
+				${task.waitingOn && html`<span class="comment-kind">waiting on ${task.waitingOn}${task.live ? ' (live)' : ''}</span>`}
+				${paused && html`<span class="comment-kind">paused${task.pausedBy ? ` by ${task.pausedBy}` : ''}</span>`}
+				<button class="btn btn-sm" onClick=${togglePause}>${paused ? 'Resume' : 'Pause'}</button>
+			</div>
 			${
 				comments.length === 0
 					? html`<p class="muted">No comments yet</p>`

@@ -48,7 +48,9 @@ export function hasActiveFilter(filter: TaskFilter): boolean {
 		Boolean(filter.assignee) ||
 		(filter.boards?.length ?? 0) > 0 ||
 		(filter.planningStatus?.length ?? 0) > 0 ||
-		filter.assessed !== undefined
+		filter.assessed !== undefined ||
+		Boolean(filter.waitingOn) ||
+		filter.paused !== undefined
 	)
 }
 
@@ -177,6 +179,8 @@ export async function createTaskWithNumber(
 				updatedAt: now,
 				deletedAt: null,
 				planning: input.planning ? mergePlanning(undefined, input.planning) : undefined,
+				...(input.waitingOn ? { waitingOn: input.waitingOn } : {}),
+				...(input.live ? { live: true } : {}),
 			}
 			const adapter = getStorageAdapter()
 			await adapter.writeValue(taskPath(scopeId, task.id), task)
@@ -200,6 +204,8 @@ function applyTaskUpdates(task: Task, updates: UpdateTaskInput): Task {
 		next.planning = mergePlanning(next.planning, updates.planning)
 	}
 	if (updates.aiAssessment !== undefined) next.aiAssessment = updates.aiAssessment
+	if (updates.waitingOn !== undefined) next.waitingOn = updates.waitingOn
+	if (updates.live !== undefined) next.live = updates.live
 	next.updatedAt = new Date().toISOString()
 	return next
 }
@@ -224,6 +230,36 @@ export async function updateTask(
 			const task = applyTaskUpdates(data, updates)
 			await adapter.writeValue(path, task, { ifMatch: etag ?? undefined })
 			await pruneScope(scopeId)
+			return task
+		}),
+	)
+}
+
+/**
+ * Puts a conversation on hold (or releases it). Separate from updateTask so the
+ * who/when of a pause is always recorded and cannot be forged by a plain update.
+ */
+export async function setTaskPaused(
+	scopeId: string,
+	id: string,
+	paused: boolean,
+	by: string,
+): Promise<Task | null> {
+	return withKeyLock(scopeTasksLock(scopeId), () =>
+		retryOnConflict(async () => {
+			const adapter = getStorageAdapter()
+			const path = taskPath(scopeId, id)
+			const { data, etag } = await adapter.readValue<Task>(path)
+			if (!data || data.deletedAt) return null
+			const now = new Date().toISOString()
+			const task: Task = {
+				...data,
+				paused,
+				pausedBy: paused ? by : null,
+				pausedAt: paused ? now : null,
+				updatedAt: now,
+			}
+			await adapter.writeValue(path, task, { ifMatch: etag ?? undefined })
 			return task
 		}),
 	)
@@ -359,6 +395,8 @@ function applyTaskFilter(tasks: Task[], filter: TaskFilter, boards: Board[]): Ta
 			const isAssessed = Boolean(task.aiAssessment)
 			if (filter.assessed !== isAssessed) return false
 		}
+		if (filter.waitingOn && task.waitingOn !== filter.waitingOn) return false
+		if (filter.paused !== undefined && Boolean(task.paused) !== filter.paused) return false
 		if (filter.assignee && task.assignee?.toLowerCase() !== filter.assignee.toLowerCase())
 			return false
 		if (filter.boards && filter.boards.length > 0 && activeBoardIds) {

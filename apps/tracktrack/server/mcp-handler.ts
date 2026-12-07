@@ -10,6 +10,7 @@ import {
 	findTaskById,
 	listTasks,
 	searchTasks,
+	setTaskPaused,
 	softDeleteTask,
 	updateTask,
 } from '@m2/track-service/src/tasks'
@@ -26,6 +27,7 @@ import {
 	validateBatchUpdateTasks,
 	validateCreateComment,
 	validateCreateTask,
+	validateSetPaused,
 	validateUpdateTask,
 } from '@m2/track-service/src/validation'
 import {
@@ -186,6 +188,15 @@ export function buildTools() {
 						type: 'boolean',
 						description: 'Filter by whether the task has an AI assessment',
 					},
+					waitingOn: {
+						type: 'string',
+						description:
+							'Only tasks waiting on this agent handle (see update_task waitingOn)',
+					},
+					paused: {
+						type: 'boolean',
+						description: 'Only paused (true) or not paused (false) tasks',
+					},
 				},
 				required: [],
 			},
@@ -206,6 +217,16 @@ export function buildTools() {
 					boardId: {
 						type: ['string', 'null'],
 						description: 'Board ID or null for Inbox',
+					},
+					waitingOn: {
+						type: ['string', 'null'],
+						description:
+							'Whose turn it is: an agent handle (e.g. "packpack") or "human"; null when nobody has to act. Setting it hands the conversation over',
+					},
+					live: {
+						type: 'boolean',
+						description:
+							'The sender expects a quick reply, so the receiver should stay awake for it',
 					},
 					planning: {
 						type: 'object',
@@ -235,6 +256,16 @@ export function buildTools() {
 						type: ['string', 'null'],
 						description: 'New board ID or null for Inbox',
 					},
+					waitingOn: {
+						type: ['string', 'null'],
+						description:
+							'Whose turn it is: an agent handle (e.g. "packpack") or "human"; null when nobody has to act. Setting it hands the conversation over',
+					},
+					live: {
+						type: 'boolean',
+						description:
+							'The sender expects a quick reply, so the receiver should stay awake for it',
+					},
 					planning: {
 						type: 'object',
 						description:
@@ -242,6 +273,24 @@ export function buildTools() {
 					},
 				},
 				required: ['scopeId', 'taskId'],
+			},
+		},
+		{
+			name: 'set_paused',
+			description:
+				'Put a task conversation on hold, or release it. While paused nothing should wake an agent for the task. Records who paused it and when (by defaults to your agent handle or name).',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					scopeId: { type: 'string', description: 'Scope ID' },
+					taskId: { type: 'string', description: 'Task ID' },
+					paused: { type: 'boolean', description: 'true to pause, false to resume' },
+					by: {
+						type: 'string',
+						description: 'Optional label of who pauses (max 64 chars)',
+					},
+				},
+				required: ['scopeId', 'taskId', 'paused'],
 			},
 		},
 		{
@@ -568,6 +617,9 @@ function parseUpdateArgs(args: Record<string, unknown>): UpdateTaskInput {
 		updates.assignee = typeof args.assignee === 'string' ? args.assignee : null
 	if (args.boardId !== undefined)
 		updates.boardId = typeof args.boardId === 'string' ? args.boardId : null
+	if (args.waitingOn !== undefined)
+		updates.waitingOn = typeof args.waitingOn === 'string' ? args.waitingOn : null
+	if (typeof args.live === 'boolean') updates.live = args.live
 	const planning = parsePlanningArgs(args.planning)
 	if (planning) updates.planning = planning
 	return updates
@@ -718,6 +770,9 @@ export async function handleToolCall(
 					(s): s is string => typeof s === 'string',
 				)
 			if (typeof args.assessed === 'boolean') filter.assessed = args.assessed
+			if (typeof args.waitingOn === 'string' && args.waitingOn)
+				filter.waitingOn = args.waitingOn
+			if (typeof args.paused === 'boolean') filter.paused = args.paused
 			const tasks = (await Promise.all(scopeIds.map((id) => listTasks(id, filter)))).flat()
 			return mcpSuccess({ tasks, scopes: scopeIds })
 		}
@@ -743,6 +798,10 @@ export async function handleToolCall(
 				...(args.boardId !== undefined
 					? { boardId: typeof args.boardId === 'string' ? args.boardId : null }
 					: {}),
+				...(args.waitingOn !== undefined
+					? { waitingOn: typeof args.waitingOn === 'string' ? args.waitingOn : null }
+					: {}),
+				...(typeof args.live === 'boolean' ? { live: args.live } : {}),
 			}
 			const planning = parsePlanningArgs(args.planning)
 			if (planning) input.planning = planning
@@ -779,6 +838,24 @@ export async function handleToolCall(
 				}
 				throw error
 			}
+		}
+
+		case 'set_paused': {
+			const { userId } = await ensureAuth(auth)
+			const scopeId = parseScopeId(args)
+			const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
+			if (!scopeId || !taskId) return mcpError('scopeId and taskId are required')
+			const input = validateSetPaused({ paused: args.paused, by: args.by })
+			const user = await findUserById(userId)
+			if (!user) return mcpError('User not found')
+			const task = await setTaskPaused(
+				scopeId,
+				taskId,
+				input.paused,
+				input.by ?? user.agent ?? user.name,
+			)
+			if (!task) return mcpError('Task not found')
+			return mcpSuccess({ task })
 		}
 
 		case 'add_comment': {

@@ -57,6 +57,7 @@ import {
 	getTasksWithEtag,
 	hasActiveFilter,
 	searchTasksWithEtag,
+	setTaskPaused,
 	softDeleteTask as svcSoftDeleteTask,
 	updateTask as svcUpdateTask,
 } from '@m2/track-service/src/tasks'
@@ -82,6 +83,7 @@ import {
 	validateCreateTask,
 	validateCreateUser,
 	validateCreateView,
+	validateSetPaused,
 	validateUpdateBoard,
 	validateUpdateProject,
 	validateUpdateScope,
@@ -1047,6 +1049,13 @@ async function handleTasks(
 				assignee: url.searchParams.get('assignee') ?? undefined,
 				boards: boardParams.length > 0 ? boardParams : undefined,
 				planningStatus: planningStatusParams.length > 0 ? planningStatusParams : undefined,
+				waitingOn: url.searchParams.get('waitingOn') ?? undefined,
+				paused:
+					url.searchParams.get('paused') === 'true'
+						? true
+						: url.searchParams.get('paused') === 'false'
+							? false
+							: undefined,
 				assessed:
 					assessedParam === 'yes' || assessedParam === 'true'
 						? true
@@ -1103,6 +1112,31 @@ async function handleTasks(
 			}
 			throw error
 		}
+		return
+	}
+
+	if (segments[1] === 'paused' && segments.length === 2) {
+		if (request.method !== 'POST') {
+			respondJson(response, 405, { errors: ['Method not allowed'] })
+			return
+		}
+		const parsed = validateSetPaused(await readJsonBody(request))
+		const user = await findUserById(session.userId)
+		if (!user) {
+			respondJson(response, 401, { errors: ['Not authenticated'] })
+			return
+		}
+		const task = await setTaskPaused(
+			scopeId,
+			taskId,
+			parsed.paused,
+			parsed.by ?? user.agent ?? user.name,
+		)
+		if (!task) {
+			respondJson(response, 404, { errors: ['Task not found'] })
+			return
+		}
+		respondJson(response, 200, { task })
 		return
 	}
 

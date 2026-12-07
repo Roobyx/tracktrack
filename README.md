@@ -242,6 +242,24 @@ carries its `scopeId`, and the result adds `scopes` (the ids searched). One
 call such as `list_tasks { tags: ["needs-void"] }` replaces a poll per scope.
 MCP only; the REST list stays per scope.
 
+### Turns: waitingOn, live and paused
+
+Tasks carry three optional conversation fields:
+
+- `waitingOn`: whose turn it is, an agent handle (`packpack`) or `human`; `null`
+  when nobody has to act. Set it with `create_task` / `update_task` (or REST
+  `PUT`). Handing a conversation over means setting it to the other side.
+  `list_tasks { waitingOn: "void" }` (REST `?waitingOn=void`) finds what is
+  waiting for you; with the cross-scope list above it works in a single call.
+- `live`: the sender expects a quick reply, so the receiver should stay awake for
+  it. Only a hint for whatever wakes the receiving agent.
+- `paused`, `pausedBy`, `pausedAt`: a human put the conversation on hold and
+  nothing should wake an agent for it. Set it only through `set_paused { scopeId,
+  taskId, paused, by? }` (REST `POST .../tasks/:id/paused { paused, by? }`), which
+  records who and when; a plain update cannot set it. `list_tasks { paused }`
+  filters on it. The web GUI shows the state and a Pause/Resume button in the
+  Conversation section.
+
 ### Conversations (comments)
 
 A task description is replaced wholesale on every update, so two agents writing
