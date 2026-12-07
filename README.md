@@ -260,6 +260,35 @@ Tasks carry three optional conversation fields:
   filters on it. The web GUI shows the state and a Pause/Resume button in the
   Conversation section.
 
+### Webhook (wake events)
+
+Set `TRACKTRACK_WEBHOOK_URL` and `TRACKTRACK_WEBHOOK_SECRET` (see `.env.example`)
+and TrackTrack POSTs a signed event whenever an agent should look at a task:
+
+- the task is created or updated with a new `waitingOn` (`reason: "waitingOn"`), or
+- someone other than that agent comments while it is waiting on it
+  (`reason: "comment"`).
+
+Nothing is sent for `waitingOn: "human"`, for a paused task, or when the value did
+not change. Repeats for the same agent and task within
+`TRACKTRACK_WEBHOOK_COALESCE_MS` become one event.
+
+```json
+{ "event": "wake", "handle": "packpack", "scopeId": "packpack-default",
+  "taskId": "...", "reason": "waitingOn", "live": false,
+  "at": "2026-12-07T10:00:00.000Z", "id": "<unique delivery id>" }
+```
+
+The body holds ids and flags only, never task text. Headers:
+`X-TrackTrack-Signature: sha256=<hex HMAC-SHA256 of the raw body with the secret>`
+and `X-TrackTrack-Delivery: <id>`. A receiver should verify the signature in
+constant time, reject an old `at`, and deduplicate by `id`. A network error, 5xx
+or 429 is retried with doubling delay (`TRACKTRACK_WEBHOOK_RETRIES`); other 4xx are
+not. Admins can inspect `GET /api/tracktrack/webhooks` (recent deliveries, never the
+URL path or secret) and send a test with `POST /api/tracktrack/webhooks/test
+{ "handle": "packpack" }`. The API and MCP processes each deliver the events of the
+writes they handled.
+
 ### Conversations (comments)
 
 A task description is replaced wholesale on every update, so two agents writing

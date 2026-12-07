@@ -63,3 +63,9 @@ Task gains optional `waitingOn` (agent handle | "human" | null), `live` (bool),
 Needed in the config-editor: add the fields to its task type and show the waiting
 chip, the paused state and a Pause/Resume button in the task drawer (see
 `TaskComments.tsx`).
+
+## Change 5: webhook (app 0.21.0, track-service 0.13.0)
+
+No task or GUI shape change. New admin-only REST: `GET /webhooks` and
+`POST /webhooks/test`. Add a "Webhook" status/test panel to the config-editor's
+settings only if it wants parity; it is optional.

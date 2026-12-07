@@ -1,6 +1,7 @@
 export * from './auth.ts'
 export * from './boards.ts'
 export * from './comments.ts'
+export * from './events.ts'
 export * from './maintenance.ts'
 export * from './numbering.ts'
 export * from './projects.ts'

@@ -1,4 +1,6 @@
+import { emitWakeForTask } from './events.ts'
 import { getStorageAdapter } from './storage/index.ts'
+import { getTask } from './tasks.ts'
 import type { Comment, CommentAuthorKind, CommentPage, CreateCommentInput } from './types.ts'
 
 /** Default and hard limit for one page of comments. */
@@ -55,6 +57,12 @@ export async function addComment(
 		createdAt: new Date().toISOString(),
 	}
 	await getStorageAdapter().writeValue(commentPath(scopeId, taskId, comment.id), comment)
+	// A comment on a task that is waiting on someone else's agent asks that agent
+	// to look; a comment from the agent the task waits on does not wake itself.
+	const task = await getTask(scopeId, taskId)
+	if (task && task.waitingOn && task.waitingOn !== author.agent) {
+		emitWakeForTask(task, task.waitingOn, 'comment')
+	}
 	return comment
 }
 

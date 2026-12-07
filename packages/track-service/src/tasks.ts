@@ -1,5 +1,6 @@
 import { findBoardById, getBoards, getBoardsWithEtag } from './boards.ts'
 import { BoardNotFoundError } from './errors.ts'
+import { emitWakeForTask } from './events.ts'
 import { pruneDeletedTasks, resolvePruneAfterDays } from './maintenance.ts'
 import { parseTaskNumber } from './numbering.ts'
 import { getStorageAdapter, retryOnConflict, type WithEtag, withKeyLock } from './storage/index.ts'
@@ -185,6 +186,7 @@ export async function createTaskWithNumber(
 			const adapter = getStorageAdapter()
 			await adapter.writeValue(taskPath(scopeId, task.id), task)
 			await pruneScope(scopeId)
+			emitWakeForTask(task, task.waitingOn, 'waitingOn')
 			return task
 		}),
 	)
@@ -230,6 +232,9 @@ export async function updateTask(
 			const task = applyTaskUpdates(data, updates)
 			await adapter.writeValue(path, task, { ifMatch: etag ?? undefined })
 			await pruneScope(scopeId)
+			if (updates.waitingOn !== undefined && task.waitingOn !== data.waitingOn) {
+				emitWakeForTask(task, task.waitingOn, 'waitingOn')
+			}
 			return task
 		}),
 	)

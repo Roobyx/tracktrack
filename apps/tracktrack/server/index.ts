@@ -15,6 +15,7 @@ import {
 import { loadTrackTrackEnv, resolveEnvFilePath } from './env-file'
 import { handleApiRequest, runBootstrap } from './routes'
 import { serveStaticDist, writeStaticResult } from './static-web'
+import { readWebhookConfig, startWebhookDelivery } from './webhook'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const workspaceRoot = resolve(__dirname, '../../..')
@@ -126,6 +127,11 @@ const server = createServer(async (request, response) => {
 checkStorage().catch((error) => {
 	console.error('[tracktrack] Storage startup check failed:', error)
 })
+
+startWebhookDelivery()
+if (readWebhookConfig()) {
+	console.log('[tracktrack] Webhook delivery enabled (TRACKTRACK_WEBHOOK_URL)')
+}
 
 const sessionCleanupTimer = setInterval(() => {
 	cleanupExpiredSessions().catch((error) => {
