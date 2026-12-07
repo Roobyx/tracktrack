@@ -339,6 +339,7 @@ the description for the brief and **comments** for the conversation:
   caller may set them, for example a reviewer UI posting as `human`. `authorId`
   is always the real account and cannot be set.
 - Body: plain text, 1-20000 characters, placeholder guard applies.
+- REST `GET .../comments` also returns `task`: `{ id, scopeId, number, title, state, tags, waitingOn, live, paused, pausedBy, pausedAt }` (no description), so a reader such as Loadout checks the pause flag and state with the same call it uses to read the thread (`limit=1` is enough).
 - Project-limited tokens only reach comments of tasks in their project.
 - The web GUI shows the thread in the task drawer and can post to it.
 

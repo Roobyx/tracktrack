@@ -367,9 +367,18 @@ describe('comments', () => {
 		})
 		expect(post.status).toBe(200)
 		const page = (await (await fetch(`${base}?limit=10`, { headers })).json()) as {
+			task: { id: string; state: string; paused: boolean; waitingOn: string | null }
 			comments: Array<{ author: string; authorKind: string }>
 		}
 		expect(page.comments[0]).toMatchObject({ author: 'reviewer', authorKind: 'human' })
+		// readers (Loadout) get the pause flag and state with every page, no second call
+		expect(page.task).toMatchObject({
+			id: taskId,
+			state: 'todo',
+			paused: false,
+			waitingOn: null,
+		})
+		expect(page.task).not.toHaveProperty('description')
 		expect(
 			(
 				await fetch(`${apiBase}/api/tracktrack/scopes/${gameScope}/tasks/nope/comments`, {
