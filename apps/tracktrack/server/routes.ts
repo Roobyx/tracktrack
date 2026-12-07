@@ -31,6 +31,7 @@ import {
 	DuplicateBoardError,
 	EmptyTagError,
 } from '@m2/track-service/src/errors'
+import { getPresence, listPresence, setPresence } from '@m2/track-service/src/presence'
 import {
 	findProjectById,
 	getProjects,
@@ -85,6 +86,7 @@ import {
 	validateCreateUser,
 	validateCreateView,
 	validateSetPaused,
+	validateSetPresence,
 	validateUpdateBoard,
 	validateUpdateProject,
 	validateUpdateScope,
@@ -372,6 +374,7 @@ async function isAllowedForLimitedToken(
 	switch (resource) {
 		case 'auth':
 		case 'mcp':
+		case 'presence':
 			return true
 		case 'projects':
 			return method === 'GET' && segments.length === 4 && segments[3] === projectId
@@ -440,6 +443,9 @@ async function dispatchApiRequest(
 			break
 		case 'webhooks':
 			await handleWebhooks(request, response, segments.slice(3))
+			break
+		case 'presence':
+			await handlePresence(request, response)
 			break
 		case 'translate':
 			await handleTranslate(request, response, segments.slice(3))
@@ -1909,6 +1915,42 @@ function upsertEnvLine(lines: string[], keyName: string, value: string): string[
  * repo-root .env (the same store the config-editor writes to) and mirrored
  * into process.env so started jobs pick them up immediately.
  */
+/**
+ * Presence of agents. Anyone signed in may read it; a machine reports it for
+ * its own agent handle (the account's handle), or an admin for any handle.
+ */
+async function handlePresence(request: IncomingMessage, response: ServerResponse): Promise<void> {
+	const token = extractAuthToken(request)
+	const session = token ? await findSessionByToken(token) : null
+	if (!session) {
+		respondJson(response, 401, { errors: ['Invalid or missing token'] })
+		return
+	}
+	if (request.method === 'GET') {
+		const handle = new URL(request.url ?? '/', 'http://localhost').searchParams.get('handle')
+		if (handle) {
+			respondJson(response, 200, { presence: await getPresence(handle.trim().toLowerCase()) })
+			return
+		}
+		respondJson(response, 200, { presence: await listPresence() })
+		return
+	}
+	if (request.method === 'POST') {
+		const parsed = validateSetPresence(await readJsonBody(request))
+		const user = await findUserById(session.userId)
+		if (!user || (user.role !== 'admin' && user.agent !== parsed.handle)) {
+			respondJson(response, 403, {
+				errors: ['You can only report presence for your own agent handle'],
+			})
+			return
+		}
+		await setPresence(parsed.handle, parsed.state, user.name)
+		respondJson(response, 200, { presence: await getPresence(parsed.handle) })
+		return
+	}
+	respondJson(response, 405, { errors: ['Method not allowed'] })
+}
+
 /**
  * Admin-only view of the outbound webhook: whether it is configured, recent
  * deliveries (newest first), and a test send. The secret and URL are never returned.

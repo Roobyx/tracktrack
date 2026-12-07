@@ -2,6 +2,8 @@ import { findSessionByToken, findUserById } from '@m2/track-service/src/auth'
 import { createBoard, getBoards, softDeleteBoard, updateBoard } from '@m2/track-service/src/boards'
 import { addComment, listComments } from '@m2/track-service/src/comments'
 import { BoardNotFoundError, DuplicateBoardError } from '@m2/track-service/src/errors'
+import { emitWakeForTask, isWakeTarget } from '@m2/track-service/src/events'
+import { getPresence, listPresence } from '@m2/track-service/src/presence'
 import { createProjectWithDefaultScope, getProjects } from '@m2/track-service/src/projects'
 import { addScopeTag, findScopeById, getScopes } from '@m2/track-service/src/scopes'
 import {
@@ -47,7 +49,12 @@ export type AuthState = {
 }
 
 /** Tools a project-limited token may call without naming a scope (results are filtered). */
-const UNSCOPED_TOOLS_FOR_LIMITED_TOKENS = new Set(['whoami', 'list_scopes', 'list_projects'])
+const UNSCOPED_TOOLS_FOR_LIMITED_TOKENS = new Set([
+	'whoami',
+	'list_scopes',
+	'list_projects',
+	'peer_status',
+])
 
 export type JsonRpcRequest = Record<string, unknown>
 
@@ -270,6 +277,35 @@ export function buildTools() {
 						type: 'object',
 						description:
 							'Planning fields to merge: implementationStatus (must|maybe|rejected|null), bigArchChange (boolean), bigCodeChange (boolean), effectOnGame (string), ideaRating (1-5|null), difficultyRating (1-5|null), implementationNotes (markdown string)',
+					},
+				},
+				required: ['scopeId', 'taskId'],
+			},
+		},
+		{
+			name: 'peer_status',
+			description:
+				'Whether an agent can be reached right now, as reported by the machine that runs it: idle (reachable), waking, running, disabled (machine up but automatic waking is off), offline (it stopped reporting) or unknown (never reported). Without handle, lists every agent that has reported. Check this before handing work over so you can tell the user the peer is asleep instead of waiting silently.',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					handle: { type: 'string', description: 'Agent handle, e.g. "packpack"' },
+				},
+				required: [],
+			},
+		},
+		{
+			name: 'wake_peer',
+			description:
+				'Ask the machine that runs an agent to start it for a task (same wake event a waitingOn hand-over raises). handle defaults to the task\'s waitingOn. Refused for paused tasks and for "human". Returns the peer\'s current status so you can see whether anything is listening; a disabled or offline peer will not start by itself.',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					scopeId: { type: 'string', description: 'Scope ID' },
+					taskId: { type: 'string', description: 'Task ID' },
+					handle: {
+						type: 'string',
+						description: "Agent handle to wake (default: the task's waitingOn)",
 					},
 				},
 				required: ['scopeId', 'taskId'],
@@ -578,6 +614,14 @@ function parseScopeIdList(args: Record<string, unknown>): string[] | null {
 	return [...new Set(ids)]
 }
 
+/**
+ * Reachability of the agent a task waits on, so a hand-over reports an asleep
+ * peer in the same reply instead of leaving the sender to wait silently.
+ */
+async function peerFor(waitingOn: string | null | undefined) {
+	return isWakeTarget(waitingOn) ? { peer: await getPresence(waitingOn) } : {}
+}
+
 function parseScopeId(args: Record<string, unknown>): string | null {
 	const value = typeof args.scopeId === 'string' ? args.scopeId.trim() : ''
 	return value && SCOPE_ID_PATTERN.test(value) ? value : null
@@ -647,6 +691,7 @@ export async function handleToolCall(
 				role: user.role,
 				agent: user.agent ?? null,
 				projectId,
+				...(user.agent ? { presence: await getPresence(user.agent) } : {}),
 			})
 		}
 
@@ -808,7 +853,7 @@ export async function handleToolCall(
 			const validated = validateCreateTask(input)
 			try {
 				const task = await createTaskWithNumber(scopeId, validated, userId)
-				return mcpSuccess({ task })
+				return mcpSuccess({ task, ...(await peerFor(task.waitingOn)) })
 			} catch (error) {
 				if (error instanceof BoardNotFoundError) {
 					return mcpError('Unknown boardId')
@@ -831,13 +876,39 @@ export async function handleToolCall(
 				if (!task) {
 					return mcpError('Task not found')
 				}
-				return mcpSuccess({ task })
+				return mcpSuccess({ task, ...(await peerFor(task.waitingOn)) })
 			} catch (error) {
 				if (error instanceof BoardNotFoundError) {
 					return mcpError('Unknown boardId')
 				}
 				throw error
 			}
+		}
+
+		case 'peer_status': {
+			await ensureAuth(auth)
+			const handle = typeof args.handle === 'string' ? args.handle.trim().toLowerCase() : ''
+			if (handle) return mcpSuccess({ presence: await getPresence(handle) })
+			return mcpSuccess({ presence: await listPresence() })
+		}
+
+		case 'wake_peer': {
+			await ensureAuth(auth)
+			const scopeId = parseScopeId(args)
+			const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
+			if (!scopeId || !taskId) return mcpError('scopeId and taskId are required')
+			const task = await findTaskById(scopeId, taskId)
+			if (!task) return mcpError('Task not found')
+			const handle =
+				typeof args.handle === 'string' && args.handle.trim()
+					? args.handle.trim().toLowerCase()
+					: (task.waitingOn ?? '')
+			if (!isWakeTarget(handle)) {
+				return mcpError('No agent to wake: pass handle or set waitingOn to an agent handle')
+			}
+			if (task.paused) return mcpError('Task is paused: resume it before waking anyone')
+			emitWakeForTask(task, handle, 'manual')
+			return mcpSuccess({ sent: true, handle, peer: await getPresence(handle) })
 		}
 
 		case 'set_paused': {
@@ -863,7 +934,8 @@ export async function handleToolCall(
 			const scopeId = parseScopeId(args)
 			const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
 			if (!scopeId || !taskId) return mcpError('scopeId and taskId are required')
-			if (!(await findTaskById(scopeId, taskId))) return mcpError('Task not found')
+			const commented = await findTaskById(scopeId, taskId)
+			if (!commented) return mcpError('Task not found')
 			const input = validateCreateComment({
 				body: args.body,
 				authorKind: args.authorKind,
@@ -876,7 +948,7 @@ export async function handleToolCall(
 				name: user.name,
 				agent: user.agent ?? null,
 			})
-			return mcpSuccess({ comment })
+			return mcpSuccess({ comment, ...(await peerFor(commented.waitingOn)) })
 		}
 
 		case 'list_comments': {

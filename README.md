@@ -289,6 +289,27 @@ URL path or secret) and send a test with `POST /api/tracktrack/webhooks/test
 { "handle": "packpack" }`. The API and MCP processes each deliver the events of the
 writes they handled.
 
+### Presence and waking a peer
+
+The machine that runs an agent (Loadout) reports its state with
+`POST /api/tracktrack/presence { handle, state }` where state is `idle`,
+`waking`, `running` or `disabled` (automatic waking is switched off). An agent
+account may report only for its own handle; an admin for any. A project-limited
+token may report for its own agent. It must re-report regularly: a report older
+than `TRACKTRACK_PRESENCE_TTL_SECONDS` (default 180) reads as `offline`, and an
+agent that never reported is `unknown`.
+
+- `peer_status { handle? }` (REST `GET /presence[?handle=]`) returns
+  `{ handle, state, updatedAt, ageSeconds }`, or all known agents without a
+  handle. `whoami` includes your own presence.
+- `create_task`, `update_task` and `add_comment` add `peer` (the same view) to
+  their reply when the task waits on an agent, so a sender learns in the same call
+  that the peer is `disabled`, `offline` or `unknown` and can tell the user
+  instead of waiting silently. The write itself always succeeds.
+- `wake_peer { scopeId, taskId, handle? }` raises the same wake event as a
+  hand-over (`reason: "manual"`, so the webhook fires) and returns the peer's
+  status. Refused for a paused task and for `human`.
+
 ### Conversations (comments)
 
 A task description is replaced wholesale on every update, so two agents writing

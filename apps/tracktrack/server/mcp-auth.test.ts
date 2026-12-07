@@ -1,6 +1,7 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { createApiToken, createUser, revokeApiToken } from '@m2/track-service/src/auth'
+import { onTrackEvent, type TrackEvent } from '@m2/track-service/src/events'
 import { createProjectWithDefaultScope, defaultScopeIdFor } from '@m2/track-service/src/projects'
 import { SqliteStorageAdapter, setStorageAdapter } from '@m2/track-service/src/storage/index.ts'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -578,5 +579,144 @@ describe('waitingOn, live and paused', () => {
 				})
 			).status,
 		).toBe(404)
+	})
+})
+
+describe('presence, peer_status and wake_peer', () => {
+	const headers = () => ({ 'X-TrackTrack-Token': agentSecret })
+	const rest = (secret: string) => ({
+		'X-TrackTrack-Token': secret,
+		'Content-Type': 'application/json',
+	})
+	let seen: TrackEvent[] = []
+	let stop: () => void = () => {}
+
+	beforeEach(() => {
+		seen = []
+		stop = onTrackEvent((event) => seen.push(event))
+	})
+	afterEach(() => stop())
+
+	function report(secret: string, handle: string, state: string) {
+		return fetch(`${apiBase}/api/tracktrack/presence`, {
+			method: 'POST',
+			headers: rest(secret),
+			body: JSON.stringify({ handle, state }),
+		})
+	}
+
+	async function makeTask(extra: Record<string, unknown> = {}) {
+		const created = await call(
+			'create_task',
+			{ scopeId: gameScope, title: 'Hand', ...extra },
+			headers(),
+		)
+		return created
+	}
+
+	it('is unknown until the machine reports, then follows its reports', async () => {
+		const before = await call('peer_status', { handle: 'packpack' }, headers())
+		expect(before.json.presence).toMatchObject({ handle: 'packpack', state: 'unknown' })
+		const ok = await report(agentSecret, 'void', 'running')
+		expect(ok.status).toBe(200)
+		const after = await call('peer_status', { handle: 'void' }, headers())
+		expect(after.json.presence).toMatchObject({ state: 'running' })
+		const all = await call('peer_status', {}, headers())
+		expect((all.json.presence as Array<{ handle: string }>).map((p) => p.handle)).toEqual([
+			'void',
+		])
+		const me = await call('whoami', {}, headers())
+		expect(me.json.presence).toMatchObject({ state: 'running' })
+	})
+
+	it('lets a machine report only for its own handle, but an admin for any', async () => {
+		expect((await report(agentSecret, 'packpack', 'idle')).status).toBe(403)
+		expect((await report(adminSecret, 'packpack', 'idle')).status).toBe(200)
+		expect((await report(agentSecret, 'void', 'sleeping')).status).toBe(400)
+		const anonymous = await fetch(`${apiBase}/api/tracktrack/presence`)
+		expect(anonymous.status).toBe(401)
+	})
+
+	it('lets a project-limited token report for its own agent', async () => {
+		expect((await report(limitedSecret, 'void', 'disabled')).status).toBe(200)
+		const read = await fetch(`${apiBase}/api/tracktrack/presence?handle=void`, {
+			headers: rest(limitedSecret),
+		})
+		expect(((await read.json()) as { presence: { state: string } }).presence.state).toBe(
+			'disabled',
+		)
+	})
+
+	it('tells a sender whether the peer behind a hand-over is reachable', async () => {
+		await report(adminSecret, 'packpack', 'disabled')
+		const created = await makeTask({ waitingOn: 'packpack' })
+		expect(created.json.peer).toMatchObject({ handle: 'packpack', state: 'disabled' })
+		const taskId = (created.json.task as { id: string }).id
+		const commented = await call(
+			'add_comment',
+			{ scopeId: gameScope, taskId, body: 'hi' },
+			headers(),
+		)
+		expect(commented.json.peer).toMatchObject({ state: 'disabled' })
+		const none = await makeTask()
+		expect(none.json.peer).toBeUndefined()
+		const human = await makeTask({ waitingOn: 'human' })
+		expect(human.json.peer).toBeUndefined()
+	})
+
+	it('wake_peer raises a manual wake, refuses paused tasks and missing targets', async () => {
+		const created = await makeTask({ waitingOn: 'packpack', live: true })
+		const taskId = (created.json.task as { id: string }).id
+		seen = []
+		const sent = await call('wake_peer', { scopeId: gameScope, taskId }, headers())
+		expect(sent.isError).toBe(false)
+		expect(sent.json).toMatchObject({ sent: true, handle: 'packpack' })
+		expect(seen).toEqual([
+			{
+				event: 'wake',
+				handle: 'packpack',
+				scopeId: gameScope,
+				taskId,
+				reason: 'manual',
+				live: true,
+			},
+		])
+		const other = await call(
+			'wake_peer',
+			{ scopeId: gameScope, taskId, handle: 'void' },
+			headers(),
+		)
+		expect(other.json).toMatchObject({ handle: 'void' })
+
+		const unassigned = (await makeTask()).json.task as { id: string }
+		const noTarget = await call(
+			'wake_peer',
+			{ scopeId: gameScope, taskId: unassigned.id },
+			headers(),
+		)
+		expect(noTarget.isError).toBe(true)
+
+		await call('set_paused', { scopeId: gameScope, taskId, paused: true }, headers())
+		seen = []
+		const paused = await call('wake_peer', { scopeId: gameScope, taskId }, headers())
+		expect(paused.isError).toBe(true)
+		expect(paused.text).toContain('paused')
+		expect(seen).toEqual([])
+	})
+
+	it('keeps wake_peer inside the token project', async () => {
+		const foreign = await makeTask()
+		const limited = { 'X-TrackTrack-Token': limitedSecret }
+		const refused = await call(
+			'wake_peer',
+			{
+				scopeId: otherScope,
+				taskId: (foreign.json.task as { id: string }).id,
+				handle: 'packpack',
+			},
+			limited,
+		)
+		expect(refused.isError).toBe(true)
+		expect(refused.text).toContain('limited to project')
 	})
 })

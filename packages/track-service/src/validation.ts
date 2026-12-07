@@ -179,6 +179,11 @@ export const StoredTextSchema = z
 /** Who a task waits on: an agent handle, or "human". Same shape as an agent handle. */
 export const WaitingOnSchema = AgentHandleSchema
 
+export const SetPresenceSchema = z.object({
+	handle: AgentHandleSchema,
+	state: z.enum(['idle', 'waking', 'running', 'disabled']),
+})
+
 export const SetPausedSchema = z.object({
 	paused: z.boolean(),
 	by: z.string().trim().min(1).max(64).optional(),
@@ -340,6 +345,9 @@ export function validateCreateTask(data: unknown) {
 }
 export function validateUpdateTask(data: unknown) {
 	return UpdateTaskSchema.parse(data)
+}
+export function validateSetPresence(data: unknown) {
+	return SetPresenceSchema.parse(data)
 }
 export function validateSetPaused(data: unknown) {
 	return SetPausedSchema.parse(data)

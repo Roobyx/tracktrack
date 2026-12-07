@@ -69,3 +69,9 @@ chip, the paused state and a Pause/Resume button in the task drawer (see
 No task or GUI shape change. New admin-only REST: `GET /webhooks` and
 `POST /webhooks/test`. Add a "Webhook" status/test panel to the config-editor's
 settings only if it wants parity; it is optional.
+
+## Change 6: presence, peer_status, wake_peer (app 0.22.0, track-service 0.14.0)
+
+New REST: `GET|POST /presence`. MCP: `peer_status`, `wake_peer`; `whoami` and the
+task/comment write replies gain `presence` / `peer`. Optional in the config-editor:
+show each agent's state next to the waiting chip.
