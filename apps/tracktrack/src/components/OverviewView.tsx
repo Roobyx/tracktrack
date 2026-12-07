@@ -1,7 +1,8 @@
+import type { PresenceView } from '@m2/track-service/src/presence'
 import type { Scope, Task } from '@m2/track-service/src/types'
 import { html } from 'htm/preact'
-import { useMemo } from 'preact/hooks'
-import type { Board } from '../api/client'
+import { useEffect, useMemo, useState } from 'preact/hooks'
+import { api, type Board } from '../api/client'
 import {
 	averageRating,
 	computeVe,
@@ -11,6 +12,19 @@ import {
 	hexToRgba,
 	veToneClass,
 } from '../utils'
+
+/** How often an open Overview refreshes agent presence. */
+const PRESENCE_REFRESH_MS = 30000
+
+const PRESENCE_COLORS: Record<string, string> = {
+	idle: '#34d399',
+	waking: '#fbbf24',
+	running: '#60a5fa',
+	disabled: '#a78bfa',
+	offline: '#fb7185',
+	unknown: '#64748b',
+}
+
 export function OverviewView({
 	tasks,
 	scope,
@@ -22,6 +36,24 @@ export function OverviewView({
 	boards: Board[]
 	onOpenTask: (task: Task) => void
 }) {
+	const [presence, setPresence] = useState<PresenceView[]>([])
+	useEffect(() => {
+		let stopped = false
+		const load = () =>
+			api
+				.getPresence()
+				.then((rows) => {
+					if (!stopped) setPresence(rows)
+				})
+				.catch(() => {})
+		load()
+		const timer = setInterval(load, PRESENCE_REFRESH_MS)
+		return () => {
+			stopped = true
+			clearInterval(timer)
+		}
+	}, [])
+
 	const metrics = useMemo(() => {
 		const statusCounts = { must: 0, maybe: 0, rejected: 0, unset: 0 }
 		const stateCounts = new Map<string, number>()
@@ -31,6 +63,10 @@ export function OverviewView({
 		let bigArch = 0
 		let bigCode = 0
 		const assigneeLoad = new Map<string, number>()
+		const waitingCounts = new Map<string, number>()
+		let paused = 0
+		let live = 0
+		let waiting = 0
 
 		for (const t of tasks) {
 			const status = t.planning?.implementationStatus
@@ -45,6 +81,12 @@ export function OverviewView({
 			if (t.aiAssessment) assessed += 1
 			if (t.planning?.bigArchChange) bigArch += 1
 			if (t.planning?.bigCodeChange) bigCode += 1
+			if (t.waitingOn) {
+				waiting += 1
+				waitingCounts.set(t.waitingOn, (waitingCounts.get(t.waitingOn) ?? 0) + 1)
+			}
+			if (t.paused) paused += 1
+			if (t.live) live += 1
 			const key = t.assignee ?? 'unassigned'
 			assigneeLoad.set(key, (assigneeLoad.get(key) ?? 0) + 1)
 		}
@@ -66,6 +108,10 @@ export function OverviewView({
 			priorityCounts: [...priorityCounts.entries()],
 			boardCounts: [...boardCounts.entries()].sort((a, b) => b[1] - a[1]),
 			assessed,
+			waiting,
+			paused,
+			live,
+			waitingCounts: [...waitingCounts.entries()].sort((a, b) => b[1] - a[1]),
 			bigArch,
 			bigCode,
 			avgIdea: averageRating(tasks.map((t) => t.planning?.ideaRating)),
@@ -104,6 +150,9 @@ export function OverviewView({
 				<${StatChip} label="Maybe" value=${String(metrics.statusCounts.maybe)} tone="maybe" />
 				<${StatChip} label="Rejected" value=${String(metrics.statusCounts.rejected)} tone="rejected" />
 				<${StatChip} label="Assessed" value=${`${metrics.assessedPct}%`} tone="accent" />
+				<${StatChip} label="Waiting on an agent" value=${String(metrics.waiting)} tone="accent" />
+				<${StatChip} label="Live" value=${String(metrics.live)} />
+				<${StatChip} label="Paused" value=${String(metrics.paused)} tone="maybe" />
 				<${StatChip} label="Avg idea" value=${metrics.avgIdea != null ? String(metrics.avgIdea) : '—'} />
 				<${StatChip} label="Avg difficulty" value=${metrics.avgDifficulty != null ? String(metrics.avgDifficulty) : '—'} />
 			</div>
@@ -178,6 +227,51 @@ export function OverviewView({
 						<div class="flag"><span class="flag-value">${metrics.assessed}</span><span class="flag-label">assessed</span></div>
 						<div class="flag"><span class="flag-value">${metrics.total - metrics.assessed}</span><span class="flag-label">unassessed</span></div>
 					</div>
+				<//>
+
+				<${Card} title="Conversations">
+					${
+						metrics.waitingCounts.length === 0
+							? html`<div class="muted">No task is waiting on anyone</div>`
+							: metrics.waitingCounts.map(
+									([handle, count]) => html`
+								<${BarRow}
+									key=${handle}
+									label=${`waiting on ${handle}`}
+									count=${count}
+									total=${metrics.waiting}
+									color="#8b5cf6"
+								/>
+							`,
+								)
+					}
+					<div class="flag-grid">
+						<div class="flag"><span class="flag-value">${metrics.waiting}</span><span class="flag-label">waiting</span></div>
+						<div class="flag"><span class="flag-value">${metrics.live}</span><span class="flag-label">live</span></div>
+						<div class="flag"><span class="flag-value">${metrics.paused}</span><span class="flag-label">paused</span></div>
+						<div class="flag"><span class="flag-value">${metrics.total - metrics.waiting}</span><span class="flag-label">nobody's turn</span></div>
+					</div>
+				<//>
+
+				<${Card} title="Agents">
+					${
+						presence.length === 0
+							? html`<div class="muted">No agent has reported yet</div>`
+							: presence.map(
+									(agent) => html`
+								<div class="bar-row" key=${agent.handle}>
+									<span class="bar-label" title=${agent.handle}>${agent.handle}</span>
+									<div class="bar-track">
+										<div
+											class="bar-fill"
+											style=${{ width: '100%', background: hexToRgba(PRESENCE_COLORS[agent.state] ?? '#64748b', 0.65) }}
+										></div>
+									</div>
+									<span class="bar-count" title=${agent.updatedAt ?? 'never reported'}>${agent.state}</span>
+								</div>
+							`,
+								)
+					}
 				<//>
 
 				<${Card} title="Workload">

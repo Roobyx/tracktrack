@@ -1,3 +1,4 @@
+import type { PresenceView } from '@m2/track-service/src/presence'
 import type {
 	AiProvider,
 	Comment,
@@ -317,6 +318,7 @@ export const api = {
 			method: 'PUT',
 			body: JSON.stringify(data),
 		}).then((r) => r.task),
+	getPresence: () => request<{ presence: PresenceView[] }>('/presence').then((r) => r.presence),
 	getComments: (scopeId: string, taskId: string, after?: string | null) =>
 		request<CommentPage>(
 			`/scopes/${scopeId}/tasks/${taskId}/comments?limit=100${after ? `&after=${encodeURIComponent(after)}` : ''}`,

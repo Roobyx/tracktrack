@@ -75,3 +75,8 @@ settings only if it wants parity; it is optional.
 New REST: `GET|POST /presence`. MCP: `peer_status`, `wake_peer`; `whoami` and the
 task/comment write replies gain `presence` / `peer`. Optional in the config-editor:
 show each agent's state next to the waiting chip.
+
+## Change 7: Overview statistics (app 0.22.1)
+
+Overview gains waiting/live/paused chips, a Conversations card and an Agents card
+(uses `GET /presence`). See `OverviewView.tsx`. Optional for the config-editor.

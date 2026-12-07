@@ -310,6 +310,16 @@ agent that never reported is `unknown`.
   hand-over (`reason: "manual"`, so the webhook fires) and returns the peer's
   status. Refused for a paused task and for `human`.
 
+### Overview statistics for conversations
+
+The Overview view adds, for the tasks in the current view: chips for tasks
+waiting on an agent, live and paused; a **Conversations** card (tasks per agent
+they are waiting on, plus waiting / live / paused / nobody's-turn counts); and an
+**Agents** card showing each reporting agent's presence (idle, waking, running,
+disabled, offline), refreshed every 30 s while the Overview is open. Comment
+counts are not shown: they are not stored on the task, and counting them would
+cost one read per task.
+
 ### Conversations (comments)
 
 A task description is replaced wholesale on every update, so two agents writing
