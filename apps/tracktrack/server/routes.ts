@@ -66,6 +66,7 @@ import type {
 	CreateBoardInput,
 	CreateTaskInput,
 	CreateViewInput,
+	Task,
 	TaskFilter,
 	UpdateBoardInput,
 	UpdateTaskInput,
@@ -1201,6 +1202,23 @@ async function handleTasks(
 	respondJson(response, 405, { errors: ['Method not allowed'] })
 }
 
+/** The task fields a conversation reader needs, without the (large) description. */
+function conversationHeader(task: Task) {
+	return {
+		id: task.id,
+		scopeId: task.scopeId,
+		number: task.number,
+		title: task.title,
+		state: task.state,
+		tags: task.tags,
+		waitingOn: task.waitingOn ?? null,
+		live: Boolean(task.live),
+		paused: Boolean(task.paused),
+		pausedBy: task.pausedBy ?? null,
+		pausedAt: task.pausedAt ?? null,
+	}
+}
+
 async function handleTaskComments(
 	request: IncomingMessage,
 	response: ServerResponse,
@@ -1220,7 +1238,7 @@ async function handleTaskComments(
 			after: url.searchParams.get('after') ?? url.searchParams.get('cursor'),
 			limit: limitParam ? Number.parseInt(limitParam, 10) : undefined,
 		})
-		respondJson(response, 200, page)
+		respondJson(response, 200, { task: conversationHeader(task), ...page })
 		return
 	}
 	if (request.method === 'POST') {
