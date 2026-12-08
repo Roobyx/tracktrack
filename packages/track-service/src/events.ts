@@ -17,6 +17,10 @@ export type WakeEvent = {
 	reason: WakeReason
 	/** The sender expects a quick reply. */
 	live: boolean
+	/** Repository name the sender asked for (an identifier, validated); absent when none. */
+	repo?: string
+	/** Coding agent the sender asked for; absent when none. */
+	harness?: 'claude' | 'kilo'
 }
 
 export type TrackEvent = WakeEvent
@@ -64,6 +68,8 @@ export function emitWakeForTask(
 		taskId: task.id,
 		reason,
 		live: Boolean(task.live),
+		...(task.repo ? { repo: task.repo } : {}),
+		...(task.harness ? { harness: task.harness } : {}),
 	})
 	return true
 }

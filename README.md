@@ -289,6 +289,30 @@ URL path or secret) and send a test with `POST /api/tracktrack/webhooks/test
 { "handle": "packpack" }`. The API and MCP processes each deliver the events of the
 writes they handled.
 
+### Agent tokens
+
+Admins create agent accounts and their API tokens over REST, the same way
+`pnpm create:token --user <handle> --agent <handle> --create-user --label <label>
+[--project <id>] [--expires-days N]` does (both call one function):
+
+- `POST /api/tracktrack/tokens { agent, label, projectId?, expiresDays? }` creates the
+  agent account (role `user`, name = handle) if no account holds the handle,
+  otherwise reuses it, and returns `{ id, token, prefix, agent, userName, projectId,
+  expiresAt, presence }` once. `presence` includes the name and picture drawn from
+  deepThought right away; if the naming service is down the token is still
+  returned, with `displayName: null`. Only the hash is stored and the token is never
+  logged; an audit line (id, agent, caller) is.
+- `GET /api/tracktrack/tokens[?agent=<handle>]` lists `{ id, prefix, agent, label,
+  projectId, createdAt, expiresAt, lastUsedAt, revokedAt }`, never the secret.
+- `DELETE /api/tracktrack/tokens/:id` revokes (rejected from the next request).
+
+Rules: admin accounts only (403 otherwise); `agent` is a handle (not `human`);
+label 1-100 characters; 409 when the handle is the name of a non-agent account; 404
+for an unknown project; 429 after 30 creations per caller per hour. A
+project-limited admin token can only create, list and revoke tokens of its own
+project: its new tokens are always limited to it, and naming another project is a
+403. `X-TrackTrack-Token` works wherever `Authorization` does.
+
 ### Agent name and avatar
 
 The same `POST /presence` call may carry `displayName` (1-64 characters) and
@@ -333,6 +357,21 @@ meant to be called as work moves between steps, and expires after
 agent does not look busy forever. `list_tasks` with `waitingOn: "*"` returns
 every task that currently waits on someone, which is the list of active
 conversations.
+
+### Repo and harness on a task
+
+`create_task` / `update_task` (and the REST task routes) accept two optional
+fields, cleared with `null`: `repo`, a repository **name** (not a path,
+`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`), and `harness`, `claude` or `kilo`. Anything
+else is refused (400 / MCP tool error). They are requests from the sender: the
+receiving machine decides whether it has that repo and tool. They appear in task
+views and lists, in the comments page's `task` header, in `GET .../tasks/:id`, in
+the GUI's Conversation section, and in the wake webhook payload (`repo`,
+`harness`, only when set, as plain identifiers like the ids).
+
+`whoami` (MCP) and `GET /api/tracktrack/auth/me` return `agent`, `displayName`
+and `avatarUrl` for the token in use (drawing the name on first use), so an agent
+learns who it is from its token.
 
 ### Presence and waking a peer
 

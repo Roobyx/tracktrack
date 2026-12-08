@@ -103,6 +103,8 @@ export function TaskComments({ task }: { task: Partial<Task> }) {
 			<div class="detail-section-head">
 				<h5>Conversation${comments.length > 0 ? ` (${comments.length})` : ''}</h5>
 				${task.waitingOn && html`<span class="comment-kind">waiting on ${task.waitingOn}${task.live ? ' (live)' : ''}</span>`}
+				${task.repo && html`<span class="comment-kind">repo ${task.repo}</span>`}
+				${task.harness && html`<span class="comment-kind">harness ${task.harness}</span>`}
 				${paused && html`<span class="comment-kind">paused${task.pausedBy ? ` by ${task.pausedBy}` : ''}</span>`}
 				<button class="btn btn-sm" onClick=${togglePause}>${paused ? 'Resume' : 'Pause'}</button>
 			</div>

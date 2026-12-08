@@ -93,6 +93,10 @@ export type Task = {
 	waitingOn?: string | null
 	/** The sender expects a quick reply, so the receiver should stay awake for it. */
 	live?: boolean
+	/** Repository (a name, not a path) the receiving agent should work in. A request, not a command. */
+	repo?: string | null
+	/** Which coding agent the sender wants for it: claude or kilo. */
+	harness?: 'claude' | 'kilo' | null
 	/** A human has put the conversation on hold: nothing should wake an agent for it. */
 	paused?: boolean
 	pausedBy?: string | null
@@ -230,6 +234,8 @@ export type CreateTaskInput = {
 	planning?: TaskPlanningUpdate
 	waitingOn?: string | null
 	live?: boolean
+	repo?: string | null
+	harness?: 'claude' | 'kilo' | null
 }
 
 export type UpdateTaskInput = {
@@ -245,6 +251,8 @@ export type UpdateTaskInput = {
 	aiAssessment?: AiAssessmentMeta
 	waitingOn?: string | null
 	live?: boolean
+	repo?: string | null
+	harness?: 'claude' | 'kilo' | null
 }
 
 export type BatchUpdateTasksInput = {

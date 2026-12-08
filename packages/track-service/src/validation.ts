@@ -156,6 +156,8 @@ export const TaskSchema = z.object({
 	aiAssessment: AiAssessmentMetaSchema.optional(),
 	waitingOn: z.string().nullable().optional(),
 	live: z.boolean().optional(),
+	repo: z.string().nullable().optional(),
+	harness: z.enum(['claude', 'kilo']).nullable().optional(),
 	paused: z.boolean().optional(),
 	pausedBy: z.string().nullable().optional(),
 	pausedAt: z.string().nullable().optional(),
@@ -202,6 +204,22 @@ export const SetStatusSchema = z.object({
 	progress: z.number().int().min(0).max(100).nullable().optional(),
 })
 
+export const REPO_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/
+export const HARNESSES = ['claude', 'kilo'] as const
+
+/** A repository name, never a path. */
+export const RepoSchema = z
+	.string()
+	.regex(REPO_PATTERN, 'repo must be a repository name (letters, digits, . _ -), not a path')
+export const HarnessSchema = z.enum(HARNESSES)
+
+export const CreateAgentTokenSchema = z.object({
+	agent: AgentHandleSchema.refine((value) => value !== 'human', '"human" is reserved'),
+	label: StoredTextSchema.pipe(z.string().min(1).max(100)),
+	projectId: z.string().trim().min(1).max(128).optional(),
+	expiresDays: z.number().int().min(0).max(3650).optional(),
+})
+
 export const SetPausedSchema = z.object({
 	paused: z.boolean(),
 	by: z.string().trim().min(1).max(64).optional(),
@@ -226,6 +244,8 @@ export const CreateTaskSchema = z.object({
 	planning: TaskPlanningUpdateSchema.optional(),
 	waitingOn: WaitingOnSchema.nullable().optional(),
 	live: z.boolean().optional(),
+	repo: RepoSchema.nullable().optional(),
+	harness: HarnessSchema.nullable().optional(),
 })
 
 export const UpdateTaskSchema = z.object({
@@ -248,6 +268,8 @@ export const UpdateTaskSchema = z.object({
 	aiAssessment: AiAssessmentMetaSchema.optional(),
 	waitingOn: WaitingOnSchema.nullable().optional(),
 	live: z.boolean().optional(),
+	repo: RepoSchema.nullable().optional(),
+	harness: HarnessSchema.nullable().optional(),
 })
 
 export const MAX_COMMENT_BODY_LENGTH = 20000
@@ -369,6 +391,9 @@ export function validateSetPresence(data: unknown) {
 }
 export function validateSetStatus(data: unknown) {
 	return SetStatusSchema.parse(data)
+}
+export function validateCreateAgentToken(data: unknown) {
+	return CreateAgentTokenSchema.parse(data)
 }
 export function validateSetPaused(data: unknown) {
 	return SetPausedSchema.parse(data)

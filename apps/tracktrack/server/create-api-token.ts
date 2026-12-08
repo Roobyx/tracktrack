@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { AgentTokenError, provisionAgentToken } from '@m2/track-service/src/agent-tokens'
 import {
 	createApiToken,
 	createUser,
@@ -8,7 +9,6 @@ import {
 	getApiTokens,
 	getUsers,
 	revokeApiToken,
-	updateUser,
 } from '@m2/track-service/src/auth'
 import { findProjectById } from '@m2/track-service/src/projects'
 import { initStorage } from '@m2/track-service/src/storage/index'
@@ -92,6 +92,28 @@ async function run(): Promise<void> {
 		fail(agentParsed.error.issues[0]?.message ?? 'invalid --agent')
 	const agent = agentParsed?.success ? agentParsed.data : undefined
 
+	if (agent) {
+		// Agent tokens go through the same function as POST /tokens.
+		try {
+			const made = await provisionAgentToken({
+				agent,
+				label,
+				userName,
+				projectId,
+				expiresInDays,
+				createdBy: CLI_ACTOR,
+				attachToExisting: true,
+			})
+			if (made.createdUser)
+				console.log(`[api-token] created non-admin user "${made.user.name}"`)
+			printToken(made.token, made.secret, made.user.name, label)
+		} catch (error) {
+			if (error instanceof AgentTokenError) fail(error.message)
+			throw error
+		}
+		return
+	}
+
 	let user = await findUserByName(userName)
 	if (!user) {
 		if (!hasFlag('--create-user')) {
@@ -108,11 +130,6 @@ async function run(): Promise<void> {
 		console.log(`[api-token] created non-admin user "${userName}"`)
 	}
 
-	if (agent && !user.agent) {
-		user = (await updateUser(user.id, { agent })) ?? user
-		console.log(`[api-token] set agent handle "${agent}" on "${user.name}"`)
-	}
-
 	const { token, secret } = await createApiToken({
 		userId: user.id,
 		label,
@@ -120,7 +137,16 @@ async function run(): Promise<void> {
 		expiresInDays,
 		projectId,
 	})
-	console.log(`[api-token] id ${token.id} for "${user.name}" (${label})`)
+	printToken(token, secret, user.name, label)
+}
+
+function printToken(
+	token: { id: string; expiresAt: string | null; projectId?: string | null },
+	secret: string,
+	userName: string,
+	label: string,
+): void {
+	console.log(`[api-token] id ${token.id} for "${userName}" (${label})`)
 	console.log(`[api-token] expires: ${token.expiresAt ?? 'never'}`)
 	console.log(`[api-token] limited to: ${token.projectId ?? 'all projects'}`)
 	console.log('[api-token] secret (shown once, store it as TRACKTRACK_TOKEN or a Bearer header):')

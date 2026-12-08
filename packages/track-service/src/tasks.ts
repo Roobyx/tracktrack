@@ -182,6 +182,8 @@ export async function createTaskWithNumber(
 				planning: input.planning ? mergePlanning(undefined, input.planning) : undefined,
 				...(input.waitingOn ? { waitingOn: input.waitingOn } : {}),
 				...(input.live ? { live: true } : {}),
+				...(input.repo ? { repo: input.repo } : {}),
+				...(input.harness ? { harness: input.harness } : {}),
 			}
 			const adapter = getStorageAdapter()
 			await adapter.writeValue(taskPath(scopeId, task.id), task)
@@ -208,6 +210,14 @@ function applyTaskUpdates(task: Task, updates: UpdateTaskInput): Task {
 	if (updates.aiAssessment !== undefined) next.aiAssessment = updates.aiAssessment
 	if (updates.waitingOn !== undefined) next.waitingOn = updates.waitingOn
 	if (updates.live !== undefined) next.live = updates.live
+	if (updates.repo !== undefined) {
+		if (updates.repo === null) delete next.repo
+		else next.repo = updates.repo
+	}
+	if (updates.harness !== undefined) {
+		if (updates.harness === null) delete next.harness
+		else next.harness = updates.harness
+	}
 	next.updatedAt = new Date().toISOString()
 	return next
 }

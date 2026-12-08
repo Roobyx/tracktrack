@@ -3,15 +3,18 @@ import { readFile, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { AgentTokenError, provisionAgentToken } from '@m2/track-service/src/agent-tokens'
 import {
 	API_TOKEN_PREFIX,
 	deleteSession,
 	findSessionByToken,
 	findUserById,
 	findUserByName,
+	getApiTokens,
 	getSessions,
 	getUsers,
 	login,
+	revokeApiToken,
 	createUser as svcCreateUser,
 	deleteUser as svcDeleteUser,
 	updateUser as svcUpdateUser,
@@ -81,6 +84,7 @@ import {
 	AgentHandleSchema,
 	SCOPE_ID_PATTERN,
 	validateBatchUpdateTasks,
+	validateCreateAgentToken,
 	validateCreateBoard,
 	validateCreateComment,
 	validateCreateProject,
@@ -382,6 +386,8 @@ async function isAllowedForLimitedToken(
 		case 'presence':
 		case 'status':
 		case 'profiles':
+		// Admin only; the handler keeps a project-limited admin inside its own project.
+		case 'tokens':
 			return true
 		case 'projects':
 			return method === 'GET' && segments.length === 4 && segments[3] === projectId
@@ -459,6 +465,9 @@ async function dispatchApiRequest(
 			break
 		case 'profiles':
 			await handleProfiles(request, response)
+			break
+		case 'tokens':
+			await handleTokens(request, response, segments.slice(3))
 			break
 		case 'translate':
 			await handleTranslate(request, response, segments.slice(3))
@@ -578,7 +587,18 @@ async function handleAuth(
 			respondJson(response, 401, { errors: ['User not found'] })
 			return
 		}
-		respondJson(response, 200, { user: { id: user.id, name: user.name, role: user.role } })
+		const profile = user.agent ? await ensureProfile(user.agent, 'tracktrack') : null
+		respondJson(response, 200, {
+			user: {
+				id: user.id,
+				name: user.name,
+				role: user.role,
+				agent: user.agent ?? null,
+				displayName: profile?.displayName ?? null,
+				avatarUrl: profile?.avatarUrl ?? null,
+				projectId: session.projectId ?? null,
+			},
+		})
 		return
 	}
 
@@ -1225,6 +1245,8 @@ function conversationHeader(task: Task) {
 		tags: task.tags,
 		waitingOn: task.waitingOn ?? null,
 		live: Boolean(task.live),
+		repo: task.repo ?? null,
+		harness: task.harness ?? null,
 		paused: Boolean(task.paused),
 		pausedBy: task.pausedBy ?? null,
 		pausedAt: task.pausedAt ?? null,
@@ -1945,6 +1967,131 @@ function upsertEnvLine(lines: string[], keyName: string, value: string): string[
  * repo-root .env (the same store the config-editor writes to) and mirrored
  * into process.env so started jobs pick them up immediately.
  */
+const TOKEN_CREATES_PER_HOUR = 30
+const tokenCreations = new Map<string, number[]>()
+
+/** True when `userId` may create another token now; records the attempt. */
+function allowTokenCreation(userId: string, now: number = Date.now()): boolean {
+	const recent = (tokenCreations.get(userId) ?? []).filter((at) => now - at < 3_600_000)
+	if (recent.length >= TOKEN_CREATES_PER_HOUR) {
+		tokenCreations.set(userId, recent)
+		return false
+	}
+	recent.push(now)
+	tokenCreations.set(userId, recent)
+	return true
+}
+
+/**
+ * Agent API tokens, admin only. `POST { agent, label, projectId?, expiresDays? }`
+ * creates (or reuses) the agent account and returns a token once; `GET
+ * [?agent=]` lists them without secrets; `DELETE /:id` revokes. A project-limited
+ * admin token can only handle tokens of its own project.
+ */
+async function handleTokens(
+	request: IncomingMessage,
+	response: ServerResponse,
+	segments: string[],
+): Promise<void> {
+	const token = extractAuthToken(request)
+	const session = token ? await findSessionByToken(token) : null
+	if (!session) {
+		respondJson(response, 401, { errors: ['Invalid or missing token'] })
+		return
+	}
+	const caller = await findUserById(session.userId)
+	if (!caller || caller.role !== 'admin') {
+		respondJson(response, 403, { errors: ['Only an admin can manage agent tokens'] })
+		return
+	}
+	const limitedTo = session.projectId ?? null
+	const users = await getUsers()
+	const view = (t: Awaited<ReturnType<typeof getApiTokens>>[number]) => ({
+		id: t.id,
+		prefix: t.prefix,
+		agent: users.find((u) => u.id === t.userId)?.agent ?? null,
+		label: t.label,
+		projectId: t.projectId ?? null,
+		createdAt: t.createdAt,
+		expiresAt: t.expiresAt,
+		lastUsedAt: t.lastUsedAt,
+		revokedAt: t.revokedAt,
+	})
+
+	if (segments.length === 0 && request.method === 'GET') {
+		const agent = new URL(request.url ?? '/', 'http://localhost').searchParams.get('agent')
+		const wanted = agent?.trim().toLowerCase()
+		const tokens = (await getApiTokens())
+			.map(view)
+			.filter((t) => t.agent && (!wanted || t.agent === wanted))
+			.filter((t) => !limitedTo || t.projectId === limitedTo)
+		respondJson(response, 200, { tokens })
+		return
+	}
+
+	if (segments.length === 0 && request.method === 'POST') {
+		const input = validateCreateAgentToken(await readJsonBody(request))
+		if (limitedTo && input.projectId && input.projectId !== limitedTo) {
+			respondJson(response, 403, {
+				errors: [`This token is limited to project "${limitedTo}"`],
+			})
+			return
+		}
+		if (!allowTokenCreation(caller.id)) {
+			respondJson(response, 429, {
+				errors: [`At most ${TOKEN_CREATES_PER_HOUR} tokens per hour; try again later`],
+			})
+			return
+		}
+		try {
+			const made = await provisionAgentToken({
+				agent: input.agent,
+				label: input.label,
+				projectId: limitedTo ?? input.projectId ?? null,
+				expiresInDays: input.expiresDays,
+				createdBy: caller.id,
+			})
+			// Naming must never fail the token: the profile is drawn best effort.
+			await ensureProfile(input.agent, caller.name).catch(() => null)
+			console.log(
+				`[tracktrack] audit: agent token ${made.token.id} created for ${input.agent} by ${caller.name} (project ${made.token.projectId ?? 'all'})`,
+			)
+			respondJson(response, 201, {
+				id: made.token.id,
+				token: made.secret,
+				prefix: made.token.prefix,
+				agent: input.agent,
+				userName: made.user.name,
+				projectId: made.token.projectId ?? null,
+				expiresAt: made.token.expiresAt,
+				presence: await getPresence(input.agent),
+			})
+		} catch (error) {
+			if (error instanceof AgentTokenError) {
+				respondJson(response, error.status, { errors: [error.message] })
+				return
+			}
+			throw error
+		}
+		return
+	}
+
+	if (segments.length === 1 && request.method === 'DELETE') {
+		const id = segments[0]
+		const target = (await getApiTokens()).find((t) => t.id === id)
+		if (!target || (limitedTo && target.projectId !== limitedTo)) {
+			respondJson(response, 404, { errors: ['Token not found'] })
+			return
+		}
+		await revokeApiToken(id)
+		console.log(`[tracktrack] audit: agent token ${id} revoked by ${caller.name}`)
+		respondJson(response, 200, { ok: true })
+		return
+	}
+
+	respondJson(response, 405, { errors: ['Method not allowed'] })
+}
+
 /**
  * What an agent says it is doing. Only an agent account reports it, for itself:
  * `POST { scopeId, taskId, activity, progress? }`, `DELETE` to clear it.

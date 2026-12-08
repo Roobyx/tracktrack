@@ -238,6 +238,17 @@ export function buildTools() {
 						description:
 							'The sender expects a quick reply, so the receiver should stay awake for it',
 					},
+					repo: {
+						type: ['string', 'null'],
+						description:
+							'Repository NAME (not a path) the receiving agent should work in, e.g. "ts-rogue"; null clears. A request: the receiver only accepts a repo its machine already has',
+					},
+					harness: {
+						type: ['string', 'null'],
+						enum: ['claude', 'kilo', null],
+						description:
+							'Which coding agent should pick this up: claude or kilo; null clears',
+					},
 					planning: {
 						type: 'object',
 						description:
@@ -275,6 +286,17 @@ export function buildTools() {
 						type: 'boolean',
 						description:
 							'The sender expects a quick reply, so the receiver should stay awake for it',
+					},
+					repo: {
+						type: ['string', 'null'],
+						description:
+							'Repository NAME (not a path) the receiving agent should work in, e.g. "ts-rogue"; null clears. A request: the receiver only accepts a repo its machine already has',
+					},
+					harness: {
+						type: ['string', 'null'],
+						enum: ['claude', 'kilo', null],
+						description:
+							'Which coding agent should pick this up: claude or kilo; null clears',
 					},
 					planning: {
 						type: 'object',
@@ -646,6 +668,17 @@ function parseScopeIdList(args: Record<string, unknown>): string[] | null {
  * Reachability of the agent a task waits on, so a hand-over reports an asleep
  * peer in the same reply instead of leaving the sender to wait silently.
  */
+/** Name, picture and presence of the calling agent (drawn from the naming service on first use). */
+async function agentIdentity(agent: string | null | undefined) {
+	if (!agent) return {}
+	const profile = await ensureProfile(agent, 'tracktrack')
+	return {
+		displayName: profile?.displayName ?? null,
+		avatarUrl: profile?.avatarUrl ?? null,
+		presence: await getPresence(agent),
+	}
+}
+
 async function peerFor(waitingOn: string | null | undefined) {
 	return isWakeTarget(waitingOn) ? { peer: await getPresence(waitingOn) } : {}
 }
@@ -692,6 +725,8 @@ function parseUpdateArgs(args: Record<string, unknown>): UpdateTaskInput {
 	if (args.waitingOn !== undefined)
 		updates.waitingOn = typeof args.waitingOn === 'string' ? args.waitingOn : null
 	if (typeof args.live === 'boolean') updates.live = args.live
+	if (args.repo !== undefined) updates.repo = args.repo as string | null
+	if (args.harness !== undefined) updates.harness = args.harness as 'claude' | 'kilo' | null
 	const planning = parsePlanningArgs(args.planning)
 	if (planning) updates.planning = planning
 	return updates
@@ -719,10 +754,7 @@ export async function handleToolCall(
 				role: user.role,
 				agent: user.agent ?? null,
 				projectId,
-				...(user.agent
-					? (await ensureProfile(user.agent, 'tracktrack'),
-						{ presence: await getPresence(user.agent) })
-					: {}),
+				...(await agentIdentity(user.agent)),
 			})
 		}
 
@@ -878,6 +910,10 @@ export async function handleToolCall(
 					? { waitingOn: typeof args.waitingOn === 'string' ? args.waitingOn : null }
 					: {}),
 				...(typeof args.live === 'boolean' ? { live: args.live } : {}),
+				...(args.repo !== undefined ? { repo: args.repo as string | null } : {}),
+				...(args.harness !== undefined
+					? { harness: args.harness as 'claude' | 'kilo' | null }
+					: {}),
 			}
 			const planning = parsePlanningArgs(args.planning)
 			if (planning) input.planning = planning

@@ -28,6 +28,9 @@ export type WakePayload = {
 	taskId: string
 	reason: WakeEvent['reason']
 	live: boolean
+	/** Plain validated identifiers, present only when the sender set them. */
+	repo?: string
+	harness?: 'claude' | 'kilo'
 	at: string
 	id: string
 }
@@ -87,6 +90,8 @@ export function buildWakePayload(event: WakeEvent, now: Date = new Date()): Wake
 		taskId: event.taskId,
 		reason: event.reason,
 		live: event.live,
+		...(event.repo ? { repo: event.repo } : {}),
+		...(event.harness ? { harness: event.harness } : {}),
 		at: now.toISOString(),
 		id: randomUUID(),
 	}

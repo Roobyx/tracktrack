@@ -1,10 +1,16 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { createApiToken, createUser, revokeApiToken } from '@m2/track-service/src/auth'
+import {
+	createApiToken,
+	createUser,
+	findUserByName,
+	revokeApiToken,
+} from '@m2/track-service/src/auth'
 import { onTrackEvent, type TrackEvent } from '@m2/track-service/src/events'
+import { resetNameLookupCooldown } from '@m2/track-service/src/profiles'
 import { createProjectWithDefaultScope, defaultScopeIdFor } from '@m2/track-service/src/projects'
 import { SqliteStorageAdapter, setStorageAdapter } from '@m2/track-service/src/storage/index.ts'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { handleApiRequest, handleMcp } from './routes.ts'
 
 type RpcResult = {
@@ -832,5 +838,283 @@ describe('presence, peer_status and wake_peer', () => {
 		)
 		expect(refused.isError).toBe(true)
 		expect(refused.text).toContain('limited to project')
+	})
+})
+
+describe('agent tokens over REST', () => {
+	const json = (secret: string) => ({
+		'X-TrackTrack-Token': secret,
+		'Content-Type': 'application/json',
+	})
+	const post = (secret: string, body: Record<string, unknown>) =>
+		fetch(`${apiBase}/api/tracktrack/tokens`, {
+			method: 'POST',
+			headers: json(secret),
+			body: JSON.stringify(body),
+		})
+	let naming: Server | null = null
+
+	afterEach(async () => {
+		vi.unstubAllEnvs()
+		resetNameLookupCooldown()
+		if (naming) await new Promise((resolve) => naming?.close(resolve))
+		naming = null
+	})
+
+	async function startNaming(): Promise<string> {
+		let next = 0
+		const names = ['Ragnaros', 'Norushen']
+		naming = createServer((_req, res) => {
+			const name = names[next++ % names.length]
+			res.setHeader('content-type', 'application/json')
+			res.end(
+				JSON.stringify({ name, slug: name.toLowerCase(), image: `/images/${name}.png` }),
+			)
+		})
+		const base = await listen(naming)
+		vi.stubEnv('TRACKTRACK_DEEPTHOUGHT_URL', base)
+		resetNameLookupCooldown()
+		return base
+	}
+
+	it('creates an agent and its token, lists it, and revokes it', async () => {
+		const base = await startNaming()
+		const created = await post(adminSecret, {
+			agent: 'laptop',
+			label: 'laptop-1',
+			projectId: 'game',
+		})
+		expect(created.status).toBe(201)
+		const body = (await created.json()) as Record<string, unknown>
+		expect(body).toMatchObject({
+			agent: 'laptop',
+			userName: 'laptop',
+			projectId: 'game',
+			presence: {
+				handle: 'laptop',
+				displayName: 'Ragnaros',
+				avatarUrl: `${base}/images/Ragnaros.png`,
+			},
+		})
+		expect(String(body.token)).toMatch(/^tt_/)
+
+		const listed = await fetch(`${apiBase}/api/tracktrack/tokens?agent=laptop`, {
+			headers: json(adminSecret),
+		})
+		const tokens = ((await listed.json()) as { tokens: Array<Record<string, unknown>> }).tokens
+		expect(tokens).toHaveLength(1)
+		expect(tokens[0]).toMatchObject({
+			id: body.id,
+			agent: 'laptop',
+			label: 'laptop-1',
+			projectId: 'game',
+		})
+		expect(JSON.stringify(tokens)).not.toContain(String(body.token))
+
+		// The same handle again reuses the account instead of creating another.
+		const second = await post(adminSecret, { agent: 'laptop', label: 'laptop-2' })
+		expect(((await second.json()) as { userName: string }).userName).toBe('laptop')
+
+		const revoked = await fetch(`${apiBase}/api/tracktrack/tokens/${String(body.id)}`, {
+			method: 'DELETE',
+			headers: json(adminSecret),
+		})
+		expect(revoked.status).toBe(200)
+		const after = await call('whoami', {}, { 'X-TrackTrack-Token': String(body.token) })
+		expect(after.isError).toBe(true)
+	})
+
+	it('hands back a token that works over MCP and REST as that agent', async () => {
+		await startNaming()
+		const made = (await (await post(adminSecret, { agent: 'laptop', label: 'l' })).json()) as {
+			token: string
+		}
+		const headers = { 'X-TrackTrack-Token': made.token }
+		const me = await call('whoami', {}, headers)
+		expect(me.json).toMatchObject({ agent: 'laptop', displayName: 'Ragnaros' })
+		const rest = await fetch(`${apiBase}/api/tracktrack/auth/me`, { headers: json(made.token) })
+		expect(((await rest.json()) as { user: Record<string, unknown> }).user).toMatchObject({
+			agent: 'laptop',
+			displayName: 'Ragnaros',
+		})
+		const task = await call('create_task', { scopeId: gameScope, title: 'T' }, headers)
+		const taskId = (task.json.task as { id: string }).id
+		const comment = await call(
+			'add_comment',
+			{ scopeId: gameScope, taskId, body: 'hi' },
+			headers,
+		)
+		expect(comment.json.comment).toMatchObject({ authorHandle: 'laptop', author: 'Ragnaros' })
+	})
+
+	it('still returns the token when the naming service is down', async () => {
+		vi.stubEnv('TRACKTRACK_DEEPTHOUGHT_URL', 'http://127.0.0.1:1')
+		resetNameLookupCooldown()
+		const created = await post(adminSecret, { agent: 'laptop', label: 'l' })
+		expect(created.status).toBe(201)
+		const body = (await created.json()) as {
+			token: string
+			presence: { displayName: string | null }
+		}
+		expect(body.token).toMatch(/^tt_/)
+		expect(body.presence.displayName).toBeNull()
+	})
+
+	it('is for admins only', async () => {
+		expect((await post(agentSecret, { agent: 'laptop', label: 'l' })).status).toBe(403)
+		const list = await fetch(`${apiBase}/api/tracktrack/tokens`, { headers: json(agentSecret) })
+		expect(list.status).toBe(403)
+		const anonymous = await fetch(`${apiBase}/api/tracktrack/tokens`)
+		expect(anonymous.status).toBe(401)
+	})
+
+	it('keeps a project-limited admin inside its project', async () => {
+		const boss = await findUserByName('boss')
+		const limitedAdmin = (
+			await createApiToken({
+				userId: boss?.id as string,
+				label: 'prov',
+				createdBy: 'test',
+				projectId: 'game',
+			})
+		).secret
+		const unlimited = await post(limitedAdmin, { agent: 'laptop', label: 'l' })
+		expect(unlimited.status).toBe(201)
+		expect(((await unlimited.json()) as { projectId: string }).projectId).toBe('game')
+		expect(
+			(await post(limitedAdmin, { agent: 'laptop', label: 'l', projectId: 'other' })).status,
+		).toBe(403)
+		// It cannot see or revoke tokens outside its project.
+		await post(adminSecret, { agent: 'wide', label: 'wide', projectId: 'other' })
+		const seen = (await (
+			await fetch(`${apiBase}/api/tracktrack/tokens`, { headers: json(limitedAdmin) })
+		).json()) as { tokens: Array<{ agent: string }> }
+		expect(seen.tokens.map((t) => t.agent).sort()).toEqual(['laptop', 'void'])
+	})
+
+	it('validates handle, label and project, and protects human accounts', async () => {
+		expect((await post(adminSecret, { agent: 'Bad Handle', label: 'l' })).status).toBe(400)
+		expect((await post(adminSecret, { agent: 'human', label: 'l' })).status).toBe(400)
+		expect((await post(adminSecret, { agent: 'laptop', label: '' })).status).toBe(400)
+		expect((await post(adminSecret, { agent: 'laptop', label: 'x'.repeat(101) })).status).toBe(
+			400,
+		)
+		expect(
+			(await post(adminSecret, { agent: 'laptop', label: 'l', projectId: 'nope' })).status,
+		).toBe(404)
+		// "boss" is a human account: its name cannot be taken as an agent handle.
+		expect((await post(adminSecret, { agent: 'boss', label: 'l' })).status).toBe(409)
+	})
+
+	it('limits creation per caller', async () => {
+		for (let i = 0; i < 30; i++) {
+			expect((await post(adminSecret, { agent: 'busy', label: `l${i}` })).status).toBe(201)
+		}
+		expect((await post(adminSecret, { agent: 'busy', label: 'one-more' })).status).toBe(429)
+	})
+})
+
+describe('repo and harness on tasks', () => {
+	const headers = () => ({ 'X-TrackTrack-Token': agentSecret })
+	let seen: TrackEvent[] = []
+	let stop: () => void = () => {}
+	beforeEach(() => {
+		seen = []
+		stop = onTrackEvent((event) => seen.push(event))
+	})
+	afterEach(() => stop())
+
+	it('round-trips through create, update, lists, header, task GET and the wake event', async () => {
+		const created = await call(
+			'create_task',
+			{
+				scopeId: gameScope,
+				title: 'R',
+				repo: 'ts-rogue',
+				harness: 'kilo',
+				waitingOn: 'packpack',
+			},
+			headers(),
+		)
+		const task = created.json.task as { id: string; repo: string; harness: string }
+		expect(task).toMatchObject({ repo: 'ts-rogue', harness: 'kilo' })
+		expect(seen[seen.length - 1]).toMatchObject({
+			handle: 'packpack',
+			repo: 'ts-rogue',
+			harness: 'kilo',
+		})
+
+		const listed = await call('list_tasks', { scopeId: gameScope }, headers())
+		expect(
+			(listed.json.tasks as Array<{ id: string; repo?: string }>).find(
+				(t) => t.id === task.id,
+			),
+		).toMatchObject({
+			repo: 'ts-rogue',
+		})
+
+		const updated = await call(
+			'update_task',
+			{ scopeId: gameScope, taskId: task.id, repo: 'packpack', harness: 'claude' },
+			headers(),
+		)
+		expect(updated.json.task).toMatchObject({ repo: 'packpack', harness: 'claude' })
+
+		const header = await fetch(
+			`${apiBase}/api/tracktrack/scopes/${gameScope}/tasks/${task.id}/comments`,
+			{
+				headers: { 'X-TrackTrack-Token': agentSecret },
+			},
+		)
+		expect(((await header.json()) as { task: Record<string, unknown> }).task).toMatchObject({
+			repo: 'packpack',
+			harness: 'claude',
+		})
+		const one = await fetch(`${apiBase}/api/tracktrack/scopes/${gameScope}/tasks/${task.id}`, {
+			headers: { 'X-TrackTrack-Token': agentSecret },
+		})
+		expect(((await one.json()) as { task: Record<string, unknown> }).task).toMatchObject({
+			repo: 'packpack',
+			harness: 'claude',
+		})
+
+		const cleared = await call(
+			'update_task',
+			{ scopeId: gameScope, taskId: task.id, repo: null, harness: null },
+			headers(),
+		)
+		expect(cleared.json.task).not.toHaveProperty('repo')
+		expect(cleared.json.task).not.toHaveProperty('harness')
+	})
+
+	it('rejects anything that is not a repository name or a known harness', async () => {
+		for (const repo of ['../etc', '/home/me/repo', 'a b', '', 'x'.repeat(101), 'bad;rm']) {
+			const result = await call(
+				'create_task',
+				{ scopeId: gameScope, title: 'R', repo },
+				headers(),
+			)
+			expect(result.isError, repo).toBe(true)
+		}
+		const bad = await call(
+			'create_task',
+			{ scopeId: gameScope, title: 'R', harness: 'vim' },
+			headers(),
+		)
+		expect(bad.isError).toBe(true)
+		const task = await call('create_task', { scopeId: gameScope, title: 'R' }, headers())
+		const taskId = (task.json.task as { id: string }).id
+		const badUpdate = await call(
+			'update_task',
+			{ scopeId: gameScope, taskId, repo: '../x' },
+			headers(),
+		)
+		expect(badUpdate.isError).toBe(true)
+		const rest = await fetch(`${apiBase}/api/tracktrack/scopes/${gameScope}/tasks/${taskId}`, {
+			method: 'PUT',
+			headers: { 'X-TrackTrack-Token': agentSecret, 'Content-Type': 'application/json' },
+			body: JSON.stringify({ repo: '/abs/path' }),
+		})
+		expect(rest.status).toBe(400)
 	})
 })
