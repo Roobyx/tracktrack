@@ -687,6 +687,70 @@ describe('presence, peer_status and wake_peer', () => {
 		expect(commented.json.comment).toMatchObject({ author: 'Ragnaros', authorHandle: 'void' })
 	})
 
+	it('lets an agent say what it is doing, and shows it to peers', async () => {
+		const task = await makeTask()
+		const taskId = (task.json.task as { id: string }).id
+		const set = await call(
+			'set_status',
+			{ scopeId: gameScope, taskId, activity: 'running tests', progress: 40 },
+			headers(),
+		)
+		expect(set.json.presence).toMatchObject({
+			handle: 'void',
+			status: { taskId, activity: 'running tests', progress: 40 },
+		})
+		const seen = await call('peer_status', { handle: 'void' }, headers())
+		expect(seen.json.presence).toMatchObject({ status: { activity: 'running tests' } })
+		const viaRest = await fetch(`${apiBase}/api/tracktrack/status`, {
+			method: 'POST',
+			headers: rest(agentSecret),
+			body: JSON.stringify({ scopeId: gameScope, taskId, activity: 'fixing it' }),
+		})
+		expect(viaRest.status).toBe(200)
+		const unknownTask = await call(
+			'set_status',
+			{ scopeId: gameScope, taskId: 'nope', activity: 'x' },
+			headers(),
+		)
+		expect(unknownTask.isError).toBe(true)
+		const cleared = await call(
+			'set_status',
+			{ scopeId: gameScope, taskId, clear: true },
+			headers(),
+		)
+		expect(cleared.json.presence).toMatchObject({ status: null })
+	})
+
+	it('keeps status for agent accounts and profile changes for the agent or an admin', async () => {
+		const human = await fetch(`${apiBase}/api/tracktrack/status`, {
+			method: 'POST',
+			headers: rest(adminSecret),
+			body: JSON.stringify({ scopeId: gameScope, taskId: 'x', activity: 'x' }),
+		})
+		expect(human.status).toBe(403)
+		const profile = (secret: string, handle: string) =>
+			fetch(`${apiBase}/api/tracktrack/profiles`, {
+				method: 'POST',
+				headers: rest(secret),
+				body: JSON.stringify({ handle, reroll: true }),
+			})
+		expect((await profile(agentSecret, 'packpack')).status).toBe(403)
+		// No naming service is configured in the test environment.
+		expect((await profile(adminSecret, 'packpack')).status).toBe(502)
+	})
+
+	it('lists every task that waits on someone with waitingOn "*"', async () => {
+		await makeTask({ title: 'No turn' })
+		const waiting = await makeTask({ title: 'Turn', waitingOn: 'packpack' })
+		const taskId = (waiting.json.task as { id: string }).id
+		const listed = await call('list_tasks', { scopeId: gameScope, waitingOn: '*' }, headers())
+		const ids = (listed.json.tasks as Array<{ id: string }>).map((t) => t.id)
+		expect(ids).toContain(taskId)
+		expect((listed.json.tasks as Array<{ waitingOn?: string }>).every((t) => t.waitingOn)).toBe(
+			true,
+		)
+	})
+
 	it('lets a project-limited token report for its own agent', async () => {
 		expect((await report(limitedSecret, 'void', 'disabled')).status).toBe(200)
 		const read = await fetch(`${apiBase}/api/tracktrack/presence?handle=void`, {

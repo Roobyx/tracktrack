@@ -32,7 +32,7 @@ import {
 	EmptyTagError,
 } from '@m2/track-service/src/errors'
 import { getPresence, listPresence, setPresence } from '@m2/track-service/src/presence'
-import { setProfile } from '@m2/track-service/src/profiles'
+import { ensureProfile, setProfile } from '@m2/track-service/src/profiles'
 import {
 	findProjectById,
 	getProjects,
@@ -51,6 +51,7 @@ import {
 	deleteScope as svcDeleteScope,
 	updateScope as svcUpdateScope,
 } from '@m2/track-service/src/scopes'
+import { clearStatus, setStatus } from '@m2/track-service/src/status'
 import {
 	batchUpdateTasks,
 	createTaskWithNumber,
@@ -77,6 +78,7 @@ import type {
 import { DEFAULT_PROJECT, DEFAULT_SCOPES } from '@m2/track-service/src/types'
 import {
 	AGENT_HANDLE_PATTERN,
+	AgentHandleSchema,
 	SCOPE_ID_PATTERN,
 	validateBatchUpdateTasks,
 	validateCreateBoard,
@@ -89,6 +91,7 @@ import {
 	validateCreateView,
 	validateSetPaused,
 	validateSetPresence,
+	validateSetStatus,
 	validateUpdateBoard,
 	validateUpdateProject,
 	validateUpdateScope,
@@ -377,6 +380,8 @@ async function isAllowedForLimitedToken(
 		case 'auth':
 		case 'mcp':
 		case 'presence':
+		case 'status':
+		case 'profiles':
 			return true
 		case 'projects':
 			return method === 'GET' && segments.length === 4 && segments[3] === projectId
@@ -448,6 +453,12 @@ async function dispatchApiRequest(
 			break
 		case 'presence':
 			await handlePresence(request, response)
+			break
+		case 'status':
+			await handleStatus(request, response)
+			break
+		case 'profiles':
+			await handleProfiles(request, response)
 			break
 		case 'translate':
 			await handleTranslate(request, response, segments.slice(3))
@@ -1935,6 +1946,85 @@ function upsertEnvLine(lines: string[], keyName: string, value: string): string[
  * into process.env so started jobs pick them up immediately.
  */
 /**
+ * What an agent says it is doing. Only an agent account reports it, for itself:
+ * `POST { scopeId, taskId, activity, progress? }`, `DELETE` to clear it.
+ */
+async function handleStatus(request: IncomingMessage, response: ServerResponse): Promise<void> {
+	const token = extractAuthToken(request)
+	const session = token ? await findSessionByToken(token) : null
+	if (!session) {
+		respondJson(response, 401, { errors: ['Invalid or missing token'] })
+		return
+	}
+	const user = await findUserById(session.userId)
+	if (!user?.agent) {
+		respondJson(response, 403, { errors: ['Only an agent account can report a status'] })
+		return
+	}
+	if (request.method === 'DELETE') {
+		await clearStatus(user.agent)
+		respondJson(response, 200, { presence: await getPresence(user.agent) })
+		return
+	}
+	if (request.method !== 'POST') {
+		respondJson(response, 405, { errors: ['Method not allowed'] })
+		return
+	}
+	const parsed = validateSetStatus(await readJsonBody(request))
+	if (!(await findTaskById(parsed.scopeId, parsed.taskId))) {
+		respondJson(response, 404, { errors: ['Task not found'] })
+		return
+	}
+	await setStatus(user.agent, parsed)
+	respondJson(response, 200, { presence: await getPresence(user.agent) })
+}
+
+/**
+ * Re-draw or pick an agent's name from the naming service:
+ * `POST { handle, reroll?: true, slug? }`. An agent for itself, an admin for anyone.
+ */
+async function handleProfiles(request: IncomingMessage, response: ServerResponse): Promise<void> {
+	const token = extractAuthToken(request)
+	const session = token ? await findSessionByToken(token) : null
+	if (!session) {
+		respondJson(response, 401, { errors: ['Invalid or missing token'] })
+		return
+	}
+	if (request.method !== 'POST') {
+		respondJson(response, 405, { errors: ['Method not allowed'] })
+		return
+	}
+	const body = (await readJsonBody(request)) as {
+		handle?: unknown
+		reroll?: unknown
+		slug?: unknown
+	}
+	const parsedHandle = AgentHandleSchema.safeParse(body.handle)
+	if (!parsedHandle.success) {
+		respondJson(response, 400, { errors: ['handle must be an agent handle'] })
+		return
+	}
+	const handle = parsedHandle.data
+	const user = await findUserById(session.userId)
+	if (!user || (user.role !== 'admin' && user.agent !== handle)) {
+		respondJson(response, 403, { errors: ['You can only change your own agent handle'] })
+		return
+	}
+	const slug = typeof body.slug === 'string' && body.slug.trim() ? body.slug.trim() : undefined
+	const profile = await ensureProfile(handle, user.name, {
+		force: body.reroll === true || Boolean(slug),
+		slug,
+	})
+	if (!profile?.displayName) {
+		respondJson(response, 502, {
+			errors: ['The naming service is not configured or did not answer'],
+		})
+		return
+	}
+	respondJson(response, 200, { presence: await getPresence(handle) })
+}
+
+/**
  * Presence of agents. Anyone signed in may read it; a machine reports it for
  * its own agent handle (the account's handle), or an admin for any handle.
  */
@@ -1969,6 +2059,7 @@ async function handlePresence(request: IncomingMessage, response: ServerResponse
 			{ displayName: parsed.displayName, avatarUrl: parsed.avatarUrl },
 			user.name,
 		)
+		await ensureProfile(parsed.handle, user.name)
 		respondJson(response, 200, { presence: await getPresence(parsed.handle) })
 		return
 	}

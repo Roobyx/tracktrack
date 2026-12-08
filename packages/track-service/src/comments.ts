@@ -1,5 +1,5 @@
 import { emitWakeForTask } from './events.ts'
-import { getProfile } from './profiles.ts'
+import { ensureProfile } from './profiles.ts'
 import { getStorageAdapter } from './storage/index.ts'
 import { getTask } from './tasks.ts'
 import type { Comment, CommentAuthorKind, CommentPage, CreateCommentInput } from './types.ts'
@@ -47,7 +47,8 @@ export async function addComment(
 	author: CommentAuthor,
 ): Promise<Comment> {
 	const kind: CommentAuthorKind = input.authorKind ?? (author.agent ? 'agent' : 'human')
-	const profile = kind === 'agent' && author.agent ? await getProfile(author.agent) : null
+	const profile =
+		kind === 'agent' && author.agent ? await ensureProfile(author.agent, 'tracktrack') : null
 	const comment: Comment = {
 		id: newCommentId(),
 		scopeId,
