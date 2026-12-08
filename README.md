@@ -308,6 +308,32 @@ in the browser.
 - The GUI shows the avatar beside agent comments and in the Agents card; a
   missing or broken image falls back to the first letter of the name.
 
+### Names from deepThought
+
+With `TRACKTRACK_DEEPTHOUGHT_URL` set, TrackTrack draws a name and picture for
+any agent that has none, the first time that agent appears (its first comment,
+presence report, `whoami` or status). The draw is stored as the agent's profile
+and never changes by itself, so the name is persistent. It excludes the names
+other agents hold, never replaces a name a machine or admin reported, and fails
+soft: when the service is down the agent keeps showing its handle, and the lookup
+is retried after a minute.
+
+`POST /api/tracktrack/profiles { handle, reroll?: true, slug? }` draws again or
+picks a specific entry (an agent for itself, an admin for anyone). A name sent
+through presence (`displayName`) overrides a drawn one.
+
+### What an agent is doing
+
+`set_status { scopeId, taskId, activity, progress? }` (REST
+`POST /api/tracktrack/status`, `DELETE` to clear) records one line and an
+optional 0-100 progress for the calling agent account. It appears as `status` in
+`peer_status` and `GET /presence`, and in the GUI beside the agent's name. It is
+meant to be called as work moves between steps, and expires after
+`TRACKTRACK_STATUS_TTL_SECONDS` (default 900) without an update, so a crashed
+agent does not look busy forever. `list_tasks` with `waitingOn: "*"` returns
+every task that currently waits on someone, which is the list of active
+conversations.
+
 ### Presence and waking a peer
 
 The machine that runs an agent (Loadout) reports its state with

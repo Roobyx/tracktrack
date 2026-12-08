@@ -15,7 +15,7 @@ import {
 import { AgentAvatar } from './AgentAvatar'
 
 /** How often an open Overview refreshes agent presence. */
-const PRESENCE_REFRESH_MS = 30000
+const PRESENCE_REFRESH_MS = 10000
 
 const PRESENCE_COLORS: Record<string, string> = {
 	idle: '#34d399',
@@ -273,6 +273,7 @@ export function OverviewView({
 									</div>
 									<span class="bar-count" title=${agent.updatedAt ?? 'never reported'}>${agent.state}</span>
 								</div>
+								${agent.status && html`<div class="agent-now muted">${agent.status.activity}${agent.status.progress != null ? ` (${agent.status.progress}%)` : ''}</div>`}
 							`,
 								)
 					}

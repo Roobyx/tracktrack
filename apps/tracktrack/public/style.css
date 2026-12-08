@@ -3387,3 +3387,11 @@ kbd {
 	color: #fff;
 	font-weight: 600;
 }
+
+.agent-now {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	font-size: 0.85em;
+	margin: 4px 0;
+}

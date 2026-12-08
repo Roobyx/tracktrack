@@ -21,6 +21,7 @@ describe('presence', () => {
 			ageSeconds: null,
 			displayName: null,
 			avatarUrl: null,
+			status: null,
 		})
 	})
 

@@ -9,8 +9,8 @@ import { AgentAvatar } from './AgentAvatar'
 
 /** How often an open thread checks for new comments. */
 const POLL_MS = 5000
-/** How often the agent names and pictures are refreshed. */
-const PROFILE_POLL_MS = 60000
+/** How often agent names, pictures and what they are doing are refreshed. */
+const PROFILE_POLL_MS = 10000
 
 export function TaskComments({ task }: { task: Partial<Task> }) {
 	const scopeId = task.scopeId as string
@@ -96,6 +96,8 @@ export function TaskComments({ task }: { task: Partial<Task> }) {
 		}
 	}
 
+	const working = Object.values(profiles).filter((agent) => agent.status?.taskId === taskId)
+
 	return html`
 		<div class="detail-section comments">
 			<div class="detail-section-head">
@@ -104,6 +106,15 @@ export function TaskComments({ task }: { task: Partial<Task> }) {
 				${paused && html`<span class="comment-kind">paused${task.pausedBy ? ` by ${task.pausedBy}` : ''}</span>`}
 				<button class="btn btn-sm" onClick=${togglePause}>${paused ? 'Resume' : 'Pause'}</button>
 			</div>
+			${working.map(
+				(agent) => html`
+					<div class="agent-now" key=${agent.handle}>
+						<${AgentAvatar} name=${agent.displayName ?? agent.handle} url=${agent.avatarUrl} size=${20} />
+						<strong>${agent.displayName ?? agent.handle}</strong>
+						<span>${agent.status?.activity}</span>
+						${agent.status?.progress != null && html`<span class="muted">${agent.status.progress}%</span>`}
+					</div>`,
+			)}
 			${
 				comments.length === 0
 					? html`<p class="muted">No comments yet</p>`

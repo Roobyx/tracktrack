@@ -1,4 +1,5 @@
 import { type AgentProfile, getProfile, listProfiles } from './profiles.ts'
+import { type AgentStatusView, getStatus, listStatuses, toStatusView } from './status.ts'
 import { getStorageAdapter } from './storage/index.ts'
 
 /**
@@ -29,9 +30,11 @@ export type PresenceView = {
 	state: PresenceState
 	updatedAt: string | null
 	ageSeconds: number | null
-	/** Name the agent goes by in conversations, when its machine reported one. */
+	/** Name the agent goes by in conversations, when it has one. */
 	displayName: string | null
 	avatarUrl: string | null
+	/** What the agent says it is doing right now; null when nothing fresh was reported. */
+	status: AgentStatusView | null
 }
 
 export const DEFAULT_PRESENCE_TTL_SECONDS = 180
@@ -64,6 +67,7 @@ export function toPresenceView(
 	now: Date = new Date(),
 	ttlSeconds: number = resolvePresenceTtlSeconds(),
 	profile: AgentProfile | null = null,
+	status: AgentStatusView | null = null,
 ): PresenceView {
 	const displayName = profile?.displayName ?? null
 	const avatarUrl = profile?.avatarUrl ?? null
@@ -75,6 +79,7 @@ export function toPresenceView(
 			ageSeconds: null,
 			displayName,
 			avatarUrl,
+			status,
 		}
 	}
 	const ageSeconds = Math.max(
@@ -88,30 +93,49 @@ export function toPresenceView(
 		ageSeconds,
 		displayName,
 		avatarUrl,
+		status,
 	}
 }
 
 export async function getPresence(handle: string, now?: Date): Promise<PresenceView> {
 	const { data } = await getStorageAdapter().readValue<PresenceRecord>(presencePath(handle))
-	return toPresenceView(handle, data, now, undefined, await getProfile(handle))
+	return toPresenceView(
+		handle,
+		data,
+		now,
+		undefined,
+		await getProfile(handle),
+		await getStatus(handle, now),
+	)
 }
 
 export async function listPresence(now?: Date): Promise<PresenceView[]> {
 	const adapter = getStorageAdapter()
 	const views: PresenceView[] = []
 	const profiles = new Map((await listProfiles()).map((p) => [p.handle, p]))
+	const statuses = await listStatuses()
+	const statusOf = (handle: string) => toStatusView(statuses.get(handle) ?? null, now)
 	const seen = new Set<string>()
 	for (const path of await adapter.listValues('presence/')) {
 		const { data } = await adapter.readValue<PresenceRecord>(path)
 		if (!data) continue
 		seen.add(data.handle)
 		views.push(
-			toPresenceView(data.handle, data, now, undefined, profiles.get(data.handle) ?? null),
+			toPresenceView(
+				data.handle,
+				data,
+				now,
+				undefined,
+				profiles.get(data.handle) ?? null,
+				statusOf(data.handle),
+			),
 		)
 	}
 	// A profile outlives its presence record, so a named agent never vanishes from the list.
 	for (const [handle, profile] of profiles) {
-		if (!seen.has(handle)) views.push(toPresenceView(handle, null, now, undefined, profile))
+		if (!seen.has(handle)) {
+			views.push(toPresenceView(handle, null, now, undefined, profile, statusOf(handle)))
+		}
 	}
 	return views.sort((a, b) => a.handle.localeCompare(b.handle))
 }

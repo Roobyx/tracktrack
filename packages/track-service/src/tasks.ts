@@ -400,7 +400,9 @@ function applyTaskFilter(tasks: Task[], filter: TaskFilter, boards: Board[]): Ta
 			const isAssessed = Boolean(task.aiAssessment)
 			if (filter.assessed !== isAssessed) return false
 		}
-		if (filter.waitingOn && task.waitingOn !== filter.waitingOn) return false
+		if (filter.waitingOn === '*') {
+			if (!task.waitingOn) return false
+		} else if (filter.waitingOn && task.waitingOn !== filter.waitingOn) return false
 		if (filter.paused !== undefined && Boolean(task.paused) !== filter.paused) return false
 		if (filter.assignee && task.assignee?.toLowerCase() !== filter.assignee.toLowerCase())
 			return false

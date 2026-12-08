@@ -4,8 +4,10 @@ import { addComment, listComments } from '@m2/track-service/src/comments'
 import { BoardNotFoundError, DuplicateBoardError } from '@m2/track-service/src/errors'
 import { emitWakeForTask, isWakeTarget } from '@m2/track-service/src/events'
 import { getPresence, listPresence } from '@m2/track-service/src/presence'
+import { ensureProfile } from '@m2/track-service/src/profiles'
 import { createProjectWithDefaultScope, getProjects } from '@m2/track-service/src/projects'
 import { addScopeTag, findScopeById, getScopes } from '@m2/track-service/src/scopes'
+import { clearStatus, setStatus } from '@m2/track-service/src/status'
 import {
 	batchUpdateTasks,
 	createTaskWithNumber,
@@ -30,6 +32,7 @@ import {
 	validateCreateComment,
 	validateCreateTask,
 	validateSetPaused,
+	validateSetStatus,
 	validateUpdateTask,
 } from '@m2/track-service/src/validation'
 import {
@@ -292,6 +295,31 @@ export function buildTools() {
 					handle: { type: 'string', description: 'Agent handle, e.g. "packpack"' },
 				},
 				required: [],
+			},
+		},
+		{
+			name: 'set_status',
+			description:
+				'Tell anyone watching what you are doing right now, so the conversation can be followed: one short line, and optionally progress 0-100. Call it when you start a step and when it changes, e.g. "running the test suite" or "reviewing PACKP-2". It shows next to your name in the conversation views and expires after 15 minutes without an update. Pass clear=true when you are done. Only agent accounts can use it, and only for themselves.',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					scopeId: {
+						type: 'string',
+						description: 'Scope ID of the task you are working on',
+					},
+					taskId: { type: 'string', description: 'Task ID' },
+					activity: {
+						type: 'string',
+						description: 'What you are doing, up to 200 characters',
+					},
+					progress: { type: 'number', description: 'Percent done, 0-100 (optional)' },
+					clear: {
+						type: 'boolean',
+						description: 'Remove your status instead of setting one',
+					},
+				},
+				required: ['scopeId', 'taskId'],
 			},
 		},
 		{
@@ -691,7 +719,10 @@ export async function handleToolCall(
 				role: user.role,
 				agent: user.agent ?? null,
 				projectId,
-				...(user.agent ? { presence: await getPresence(user.agent) } : {}),
+				...(user.agent
+					? (await ensureProfile(user.agent, 'tracktrack'),
+						{ presence: await getPresence(user.agent) })
+					: {}),
 			})
 		}
 
@@ -890,6 +921,26 @@ export async function handleToolCall(
 			const handle = typeof args.handle === 'string' ? args.handle.trim().toLowerCase() : ''
 			if (handle) return mcpSuccess({ presence: await getPresence(handle) })
 			return mcpSuccess({ presence: await listPresence() })
+		}
+
+		case 'set_status': {
+			const { userId } = await ensureAuth(auth)
+			const user = await findUserById(userId)
+			if (!user?.agent) return mcpError('Only an agent account can report a status')
+			if (args.clear === true) {
+				await clearStatus(user.agent)
+				return mcpSuccess({ presence: await getPresence(user.agent) })
+			}
+			const input = validateSetStatus({
+				scopeId: parseScopeId(args),
+				taskId: typeof args.taskId === 'string' ? args.taskId.trim() : '',
+				activity: args.activity,
+				progress: args.progress,
+			})
+			if (!(await findTaskById(input.scopeId, input.taskId)))
+				return mcpError('Task not found')
+			await setStatus(user.agent, input)
+			return mcpSuccess({ presence: await getPresence(user.agent) })
 		}
 
 		case 'wake_peer': {

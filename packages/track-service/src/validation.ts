@@ -195,6 +195,13 @@ export const SetPresenceSchema = z.object({
 		.optional(),
 })
 
+export const SetStatusSchema = z.object({
+	scopeId: z.string().trim().min(1).max(128),
+	taskId: z.string().trim().min(1).max(128),
+	activity: StoredTextSchema.pipe(z.string().min(1).max(200)),
+	progress: z.number().int().min(0).max(100).nullable().optional(),
+})
+
 export const SetPausedSchema = z.object({
 	paused: z.boolean(),
 	by: z.string().trim().min(1).max(64).optional(),
@@ -359,6 +366,9 @@ export function validateUpdateTask(data: unknown) {
 }
 export function validateSetPresence(data: unknown) {
 	return SetPresenceSchema.parse(data)
+}
+export function validateSetStatus(data: unknown) {
+	return SetStatusSchema.parse(data)
 }
 export function validateSetPaused(data: unknown) {
 	return SetPausedSchema.parse(data)
