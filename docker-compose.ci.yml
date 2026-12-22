@@ -1,0 +1,7 @@
+# CI gate for the `tracktrack-ci` Coolify app. See Dockerfile.ci.
+services:
+  gate:
+    build:
+      context: .
+      dockerfile: Dockerfile.ci
+    restart: "no"
