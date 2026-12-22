@@ -74,8 +74,22 @@ this service over `TRACKTRACK_URL`.
   to the data model when they are domain values.
 - Keep Biome rules; format with tabs, single quotes, no semicolons.
 - Prefer targeted reads of the owning module over broad scans.
-- Validate with the narrowest command first: `pnpm --filter track-service test`,
-  `pnpm --filter tracktrack typecheck`, then `pnpm verify` before finishing.
+- Nothing is built or tested on the developer machine: every new executable a
+  build writes trips the company laptop's security alerts. The gate runs in
+  Coolify; see **CI gate** below.
+
+## CI gate
+
+Coolify app `tracktrack-ci` (`gisqju9ad6e0ik0pj4eimxym`, tracktrack project)
+builds `Dockerfile.ci` through `docker-compose.ci.yml`, and that build runs
+`pnpm verify` (format, typecheck, vitest, build). To prove a change:
+
+1. Push the branch.
+2. Over the `mcp-coolify` tools, `manage_application update` the app with
+   `git_branch` set to it, then `deploy`.
+3. Poll `get_deployment` until it is `finished` or `failed`. Done when it is
+   `finished` on the branch head commit; report nothing as passing without it.
+4. Stop the app's container, merge, and deploy prod (`ap9qnckkcp8okyrhgdv31fqs`).
 
 ## Version Bump Rule
 
